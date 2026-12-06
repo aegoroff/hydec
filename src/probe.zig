@@ -92,7 +92,7 @@ const Shared = struct {
     verbose: bool,
     check_volume: bool,
     timeout_secs: u32,
-    /// Optional interface/source-IP spec forwarded to `connectHostPortWithAddresses` (`null` = default).
+    /// Optional interface/source-IP spec forwarded to `connectHostPortUntil` (`null` = default).
     bind: ?[]const u8,
     mutex: Io.Mutex = .init,
     stats: *Stats,
@@ -109,12 +109,12 @@ const Shared = struct {
 /// How many successful probes are required for `ping` / `best` (see `TRANSIENT_RETRIES`).
 pub const PROBE_ATTEMPTS: usize = 3;
 
-pub fn probeOne(
+fn probeOne(
     gpa: std.mem.Allocator,
     io: Io,
     proxy: proxy_uri.Proxy,
     target: util.Target,
-    timeout_secs: u32,
+    deadline: i128,
     bind: ?[]const u8,
     addresses: ?*netutil.ProbeAddresses,
     stage: *util.Stage,
@@ -136,7 +136,7 @@ pub fn probeOne(
             }
             const method = proxy.method orelse return error.InvalidProxyUri;
             const password = proxy.password orelse return error.InvalidProxyUri;
-            break :blk try ss.probe(gpa, io, proxy.host, proxy.port, method, password, target, timeout_secs, bind, addresses, stage, dialed);
+            break :blk try ss.probe(gpa, io, proxy.host, proxy.port, method, password, target, deadline, bind, addresses, stage, dialed);
         },
         .trojan => blk: {
             if (proxy.transport != .tcp and proxy.transport != .ws) return error.UnsupportedTransport;
@@ -165,7 +165,7 @@ pub fn probeOne(
                 .ws_host = host_hdr,
                 .alpn = alpn_list,
                 .allow_insecure = allow_insecure,
-            }, target, timeout_secs, bind, addresses, stage, dialed);
+            }, target, deadline, bind, addresses, stage, dialed);
         },
         .vless => blk: {
             if (proxy.security != .reality) return error.UnsupportedSecurity;
@@ -215,14 +215,14 @@ pub fn probeOne(
                 sid,
                 transport,
                 target,
-                timeout_secs,
+                deadline,
                 bind,
                 addresses,
                 stage,
                 dialed,
             );
         },
-        .hysteria2 => try hy2.probe(gpa, io, proxy, target, timeout_secs, bind, addresses, stage, dialed),
+        .hysteria2 => try hy2.probe(gpa, io, proxy, target, deadline, bind, addresses, stage, dialed),
         .vmess => error.SkippedVmess,
         .unsupported => error.UnsupportedProtocol,
     };
@@ -369,9 +369,27 @@ pub fn probeLatency(
     stage: *util.Stage,
     dialed: *?Io.net.IpAddress,
 ) !Latency {
+    return probeLatencyWith(probeOne, gpa, io, proxy, timeout_secs, bind, addresses, resolution_error, check_volume, stage, dialed);
+}
+
+fn probeLatencyWith(
+    comptime runProbe: anytype,
+    gpa: std.mem.Allocator,
+    io: Io,
+    proxy: proxy_uri.Proxy,
+    timeout_secs: u32,
+    bind: ?[]const u8,
+    addresses: ?[]Io.net.IpAddress,
+    resolution_error: ?anyerror,
+    check_volume: bool,
+    stage: *util.Stage,
+    dialed: *?Io.net.IpAddress,
+) !Latency {
+    dialed.* = null;
     if (resolution_error) |err| return err;
 
     var address_cache: netutil.ProbeAddresses = .{ .resolved = addresses orelse &.{} };
+    var pinned: ?Io.net.IpAddress = null;
     const Prober = struct {
         gpa: std.mem.Allocator,
         io: Io,
@@ -380,31 +398,60 @@ pub fn probeLatency(
         bind: ?[]const u8,
         addresses: *netutil.ProbeAddresses,
         stage: *util.Stage,
-        dialed: *?Io.net.IpAddress,
+        pinned: *?Io.net.IpAddress,
 
         fn probe(self: @This()) !u64 {
             var one: Io.net.IpAddress = undefined;
-            const ms = try probeOne(self.gpa, self.io, self.proxy, util.LATENCY_TARGET, self.timeout_secs, self.bind, self.addresses, self.stage, &one);
-            self.dialed.* = one;
+            const first = self.pinned.* == null;
+            const ms = try probeWithin(runProbe, self.gpa, self.io, self.proxy, util.LATENCY_TARGET, self.timeout_secs, self.bind, self.addresses, self.stage, if (first) &one else null);
+            if (first) {
+                // Rank and print only an address that served the whole series.
+                self.pinned.* = one;
+                self.addresses.storage[0] = one;
+                self.addresses.resolved = self.addresses.storage[0..1];
+            }
             return ms;
         }
     };
     var samples: [PROBE_ATTEMPTS]u64 = undefined;
-    const retries = try collectSamples(Prober{ .gpa = gpa, .io = io, .proxy = proxy, .timeout_secs = timeout_secs, .bind = bind, .addresses = &address_cache, .stage = stage, .dialed = dialed }, &samples);
+    const retries = try collectSamples(Prober{ .gpa = gpa, .io = io, .proxy = proxy, .timeout_secs = timeout_secs, .bind = bind, .addresses = &address_cache, .stage = stage, .pinned = &pinned }, &samples);
     var latency = Latency.fromSamples(&samples);
     latency.retries = retries;
     if (check_volume) {
-        var one: Io.net.IpAddress = undefined;
-        _ = probeOne(gpa, io, proxy, util.VOLUME_TARGET, timeout_secs, bind, &address_cache, stage, &one) catch |err| switch (err) {
+        _ = probeWithin(runProbe, gpa, io, proxy, util.VOLUME_TARGET, timeout_secs, bind, &address_cache, stage, null) catch |err| switch (err) {
             error.VolumeRefused => {
                 if (!volumeRefusalIgnored(proxy)) return err;
                 std.log.warn("volume check skipped for {s}:{d}: download refused", .{ proxy.host, proxy.port });
             },
             else => return volumeError(err, stage.*),
         };
-        dialed.* = one;
     }
+    dialed.* = pinned;
     return latency;
+}
+
+/// One attempt under a fresh `-t` deadline. A reply that lands after the
+/// deadline, before the watchdog could fire, is a timeout for every protocol.
+fn probeWithin(
+    comptime runProbe: anytype,
+    gpa: std.mem.Allocator,
+    io: Io,
+    proxy: proxy_uri.Proxy,
+    target: util.Target,
+    timeout_secs: u32,
+    bind: ?[]const u8,
+    addresses: *netutil.ProbeAddresses,
+    stage: *util.Stage,
+    dialed: ?*Io.net.IpAddress,
+) !u64 {
+    const deadline = netutil.deadlineNs(io, timeout_secs);
+    const ms = runProbe(gpa, io, proxy, target, deadline, bind, addresses, stage, dialed) catch |err| {
+        // A late refusal must not reach the caller's VolumeRefused exemption.
+        if (err == error.VolumeRefused and netutil.monoNow(io) >= deadline) return error.Timeout;
+        return err;
+    };
+    if (netutil.monoNow(io) >= deadline) return error.Timeout;
+    return ms;
 }
 
 fn volumeRefusalIgnored(proxy: proxy_uri.Proxy) bool {
@@ -818,7 +865,40 @@ fn dupeNameOwnerKey(gpa: std.mem.Allocator, host: []const u8) ![]u8 {
 }
 
 const MAX_RESOLVED_ADDRESSES = 32;
-const EndpointOwners = std.array_hash_map.String([]const u8);
+const EndpointOwners = std.array_hash_map.String(usize);
+
+// The union root is chosen by size; the queue head is chosen by the first
+// matching endpoint, independently of the root. Splicing queues keeps the
+// previous probe order without copying any items during a merge.
+const GroupLink = struct {
+    parent: usize,
+    size: usize = 1,
+    head: usize,
+    tail: usize,
+    next: ?usize = null,
+
+    fn root(links: []GroupLink, index: usize) usize {
+        var i = index;
+        while (links[i].parent != i) {
+            links[i].parent = links[links[i].parent].parent;
+            i = links[i].parent;
+        }
+        return i;
+    }
+
+    fn join(links: []GroupLink, first: usize, second: usize) usize {
+        const a = root(links, first);
+        const b = root(links, second);
+        if (a == b) return a;
+        const keep, const drop = if (links[a].size >= links[b].size) .{ a, b } else .{ b, a };
+        links[links[a].tail].next = links[b].head;
+        links[keep].head = links[a].head;
+        links[keep].tail = links[b].tail;
+        links[keep].size += links[drop].size;
+        links[drop].parent = keep;
+        return keep;
+    }
+};
 
 const SystemResolver = struct {
     fn lookup(_: @This(), io: Io, host: []const u8, deadline: i128, addresses: []Io.net.IpAddress) ![]Io.net.IpAddress {
@@ -851,41 +931,21 @@ fn getOrCreateGroup(
     return gop.key_ptr.*;
 }
 
-/// Merge two queues when a hostname bridges address sets that were disjoint before.
-fn mergeGroups(
-    gpa: std.mem.Allocator,
-    groups: *GroupMap,
-    owners: *EndpointOwners,
-    target_key: []const u8,
-    source_key: []const u8,
-) !void {
-    if (std.mem.eql(u8, target_key, source_key)) return;
-
-    const target = groups.getPtr(target_key).?;
-    const source = groups.get(source_key).?;
-    try target.ensureUnusedCapacity(gpa, source.items.len);
-    target.appendSliceAssumeCapacity(source.items);
-
-    const removed = groups.fetchOrderedRemove(source_key).?;
-    var removed_list = removed.value;
-    removed_list.deinit(gpa);
-    for (owners.values()) |*owner| {
-        if (std.mem.eql(u8, owner.*, source_key)) owner.* = target_key;
-    }
-    gpa.free(removed.key);
-}
-
-fn addEndpointOwner(gpa: std.mem.Allocator, owners: *EndpointOwners, endpoint_key: []const u8, group_key: []const u8) !void {
-    const owned_key = try gpa.dupe(u8, endpoint_key);
-    const gop = owners.getOrPut(gpa, owned_key) catch |err| {
-        gpa.free(owned_key);
+// Takes ownership of key even on allocation failure. Map entries keep the
+// original index: find its current group through the union links on demand.
+fn linkEndpoint(gpa: std.mem.Allocator, owners: *EndpointOwners, links: []GroupLink, key: []u8, index: usize, first: *?usize) !void {
+    const slot = owners.getOrPut(gpa, key) catch |err| {
+        gpa.free(key);
         return err;
     };
-    if (gop.found_existing) {
-        gpa.free(owned_key);
-        std.debug.assert(std.mem.eql(u8, gop.value_ptr.*, group_key));
-    } else {
-        gop.value_ptr.* = group_key;
+    if (!slot.found_existing) {
+        slot.value_ptr.* = index;
+        return;
+    }
+    gpa.free(key);
+    const previous = slot.value_ptr.*;
+    if (previous != index) {
+        first.* = if (first.*) |head| GroupLink.join(links, head, previous) else previous;
     }
 }
 
@@ -893,6 +953,14 @@ const PendingEntry = struct {
     raw: []const u8,
     proxy: proxy_uri.Proxy,
     endpoint: union(enum) { literal: Io.net.IpAddress, lookup: usize },
+    moved: bool = false,
+
+    fn resolved(self: *const PendingEntry, names: []const NameResolution) []const Io.net.IpAddress {
+        return switch (self.endpoint) {
+            .literal => |*ip| @as(*const [1]Io.net.IpAddress, @ptrCast(ip)),
+            .lookup => |index| names[index].addresses,
+        };
+    }
 };
 
 const NameResolution = struct {
@@ -971,8 +1039,9 @@ fn collectGroupsWithResolver(
 ) !GroupMap {
     var pending: std.ArrayList(PendingEntry) = .empty;
     defer pending.deinit(gpa);
-    var moved: usize = 0;
-    errdefer for (pending.items[moved..]) |*entry| entry.proxy.deinit(gpa);
+    errdefer for (pending.items) |*entry| {
+        if (!entry.moved) entry.proxy.deinit(gpa);
+    };
 
     var names: std.array_hash_map.String(NameResolution) = .empty;
     defer {
@@ -1042,69 +1111,55 @@ fn collectGroupsWithResolver(
     var owners: EndpointOwners = .empty;
     defer freeEndpointOwners(gpa, &owners);
 
-    // Grouping stays sequential and in line order; only resolution was parallel.
+    const links = try gpa.alloc(GroupLink, pending.items.len);
+    defer gpa.free(links);
+    const resolutions = names.values();
     for (pending.items, 0..) |*entry, i| {
-        const proxy = entry.proxy;
-        const addresses = try gpa.dupe(Io.net.IpAddress, switch (entry.endpoint) {
-            .literal => |ip| &.{ip},
-            .lookup => |index| names.values()[index].addresses,
-        });
-        errdefer gpa.free(addresses);
-        for (addresses) |*address| address.setPort(proxy.port);
-        const resolution_error: ?anyerror = switch (entry.endpoint) {
-            .literal => null,
-            .lookup => |index| if (names.values()[index].err) |err| switch (err) {
-                error.Timeout, error.UnknownHostName, error.NoAddressReturned => err,
-                else => null,
-            } else null,
-        };
-
-        var endpoint_keys: [MAX_RESOLVED_ADDRESSES][]u8 = undefined;
-        var endpoint_count: usize = 0;
-        defer for (endpoint_keys[0..endpoint_count]) |key| gpa.free(key);
+        links[i] = .{ .parent = i, .head = i, .tail = i };
+        var first: ?usize = null;
+        const addresses = entry.resolved(resolutions);
         for (addresses) |address| {
-            endpoint_keys[endpoint_count] = try dupeIpKey(gpa, address);
-            endpoint_count += 1;
+            try linkEndpoint(gpa, &owners, links, try dupeIpKey(gpa, address), i, &first);
         }
-        const endpoints = endpoint_keys[0..endpoint_count];
-        const name_key: ?[]u8 = if (entry.endpoint == .lookup) try dupeNameOwnerKey(gpa, proxy.host) else null;
-        defer if (name_key) |key| gpa.free(key);
+        if (entry.endpoint == .lookup) {
+            try linkEndpoint(gpa, &owners, links, try dupeNameOwnerKey(gpa, entry.proxy.host), i, &first);
+        }
+        if (addresses.len == 0) {
+            try linkEndpoint(gpa, &owners, links, try gpa.dupe(u8, "unresolved"), i, &first);
+        }
+        if (first) |head| _ = GroupLink.join(links, head, i);
+    }
 
-        var group_key: ?[]const u8 = null;
-        for (endpoints) |endpoint| {
-            if (owners.get(endpoint)) |existing| {
-                group_key = existing;
-                break;
-            }
+    // Materialize each surviving queue once, in its original creation order.
+    for (pending.items, 0..) |*head, i| {
+        const root = GroupLink.root(links, i);
+        if (links[root].head != i) continue;
+        const resolved = head.resolved(resolutions);
+        const key = if (resolved.len > 0) try dupeIpKey(gpa, resolved[0]) else try gpa.dupe(u8, "unresolved");
+        defer gpa.free(key);
+        const group_key = try getOrCreateGroup(gpa, &groups, key);
+        const items = groups.getPtr(group_key).?;
+        try items.ensureUnusedCapacity(gpa, links[root].size);
+        var next: ?usize = i;
+        while (next) |index| : (next = links[index].next) {
+            const entry = &pending.items[index];
+            const addresses = try gpa.dupe(Io.net.IpAddress, entry.resolved(resolutions));
+            for (addresses) |*address| address.setPort(entry.proxy.port);
+            const resolution_error: ?anyerror = switch (entry.endpoint) {
+                .literal => null,
+                .lookup => |name| if (resolutions[name].err) |err| switch (err) {
+                    error.Timeout, error.UnknownHostName, error.NoAddressReturned => err,
+                    else => null,
+                } else null,
+            };
+            items.appendAssumeCapacity(.{
+                .raw = entry.raw,
+                .proxy = entry.proxy,
+                .addresses = addresses,
+                .resolution_error = resolution_error,
+            });
+            entry.moved = true;
         }
-        if (group_key == null) {
-            if (name_key) |key| {
-                if (owners.get(key)) |existing| group_key = existing;
-            }
-        }
-        if (group_key == null) {
-            const first_key = if (endpoints.len > 0) endpoints[0] else "unresolved";
-            group_key = try getOrCreateGroup(gpa, &groups, first_key);
-        }
-
-        // A new name can connect two previously separate address sets. Their queues
-        // must become one before any workers start.
-        for (endpoints) |endpoint| {
-            if (owners.get(endpoint)) |existing| try mergeGroups(gpa, &groups, &owners, group_key.?, existing);
-        }
-        if (name_key) |key| {
-            if (owners.get(key)) |existing| try mergeGroups(gpa, &groups, &owners, group_key.?, existing);
-        }
-        for (endpoints) |endpoint| try addEndpointOwner(gpa, &owners, endpoint, group_key.?);
-        if (name_key) |key| try addEndpointOwner(gpa, &owners, key, group_key.?);
-
-        try groups.getPtr(group_key.?).?.append(gpa, .{
-            .raw = entry.raw,
-            .proxy = proxy,
-            .addresses = addresses,
-            .resolution_error = resolution_error,
-        });
-        moved = i + 1;
     }
 
     return groups;
@@ -1650,7 +1705,7 @@ test "probeOne rejects Trojan transports it cannot carry before dialing" {
         var stage: util.Stage = .setup;
 
         // Act / Assert: 192.0.2.1 is TEST-NET, so reaching the dial would hang or fail differently.
-        try std.testing.expectError(error.UnsupportedTransport, probeOne(gpa, std.testing.io, proxy, util.LATENCY_TARGET, 1, null, null, &stage, null));
+        try std.testing.expectError(error.UnsupportedTransport, probeOne(gpa, std.testing.io, proxy, util.LATENCY_TARGET, netutil.deadlineNs(std.testing.io, 1), null, null, &stage, null));
         try std.testing.expectEqual(util.Stage.setup, stage);
     }
 }
@@ -1667,7 +1722,7 @@ test "probeOne rejects non-TLS Trojan security before dialing" {
         var stage: util.Stage = .setup;
 
         // Act / Assert: 192.0.2.1 is TEST-NET, so reaching the dial would fail differently.
-        try std.testing.expectError(error.UnsupportedSecurity, probeOne(gpa, std.testing.io, proxy, util.LATENCY_TARGET, 1, null, null, &stage, null));
+        try std.testing.expectError(error.UnsupportedSecurity, probeOne(gpa, std.testing.io, proxy, util.LATENCY_TARGET, netutil.deadlineNs(std.testing.io, 1), null, null, &stage, null));
         try std.testing.expectEqual(util.Stage.setup, stage);
     }
 }
@@ -1706,7 +1761,7 @@ test "probeOne rejects SS plugins before opening a socket" {
         var proxy = try proxy_uri.parse(gpa, line);
         defer proxy.deinit(gpa);
         var stage: util.Stage = .setup;
-        try std.testing.expectError(error.UnsupportedPlugin, probeOne(gpa, io, proxy, util.LATENCY_TARGET, 1, null, null, &stage, null));
+        try std.testing.expectError(error.UnsupportedPlugin, probeOne(gpa, io, proxy, util.LATENCY_TARGET, netutil.deadlineNs(std.testing.io, 1), null, null, &stage, null));
         try std.testing.expectEqual(util.Stage.setup, stage);
     }
 
@@ -1979,6 +2034,47 @@ test "collectGroups merges aliases, IP literals, and overlapping resolved addres
     try std.testing.expectEqualStrings("192.0.2.1", merged[4].proxy.host);
     try std.testing.expectEqualStrings("::ffff:192.0.2.1", merged[5].proxy.host);
     try std.testing.expectEqual(@as(usize, 1), groups.get("192.0.2.3").?.items.len);
+}
+
+test "collectGroups preserves queue order through a long chain of DNS bridges" {
+    const Resolver = struct {
+        fn ip(index: usize) Io.net.IpAddress {
+            return .{ .ip4 = .{ .bytes = .{ 10, 0, @intCast(index >> 8), @truncate(index) }, .port = 0 } };
+        }
+
+        fn lookup(_: @This(), _: Io, host: []const u8, _: i128, addresses: []Io.net.IpAddress) ![]Io.net.IpAddress {
+            const index = try std.fmt.parseInt(usize, host["bridge-".len .. host.len - ".example".len], 10);
+            addresses[0] = ip(index);
+            addresses[1] = ip(index - 1);
+            return addresses[0..2];
+        }
+    };
+
+    const count = 2048;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const lines = try arena.allocator().alloc([]const u8, 2 * count - 1);
+    for (lines[0..count], 0..) |*line, index| {
+        const bytes = Resolver.ip(index).ip4.bytes;
+        line.* = try std.fmt.allocPrint(arena.allocator(), "trojan://pw@10.0.{d}.{d}:443", .{ bytes[2], bytes[3] });
+    }
+    for (lines[count..], 1..) |*line, index| {
+        line.* = try std.fmt.allocPrint(arena.allocator(), "trojan://pw@bridge-{d}.example:443", .{index});
+    }
+
+    const gpa = std.testing.allocator;
+    var stats: Stats = .{};
+    var groups = try collectGroupsWithResolver(gpa, std.testing.io, lines, &stats, false, 5, Resolver{});
+    defer freeGroups(gpa, &groups);
+    try std.testing.expectEqual(@as(usize, 1), groups.count());
+    const items = groups.get("10.0.7.255").?.items;
+    try std.testing.expectEqual(lines.len, items.len);
+    for (items[0..count], 0..) |item, index| {
+        try std.testing.expectEqualStrings(lines[count - 1 - index], item.raw);
+    }
+    for (items[count..], lines[count..]) |item, line| {
+        try std.testing.expectEqualStrings(line, item.raw);
+    }
 }
 
 test "collectGroups puts distinct unresolved names in one sequential queue" {
@@ -2470,6 +2566,84 @@ test "volume refusal is ignored only after a warmup" {
     var trojan_proxy = vless_tcp;
     trojan_proxy.kind = .trojan;
     try std.testing.expect(volumeRefusalIgnored(trojan_proxy));
+}
+
+test "probeWithin turns a volume refusal after the deadline into a stall" {
+    const Fake = struct {
+        fn run(_: std.mem.Allocator, _: Io, _: proxy_uri.Proxy, _: util.Target, _: i128, _: ?[]const u8, _: ?*netutil.ProbeAddresses, stage: *util.Stage, _: ?*Io.net.IpAddress) !u64 {
+            stage.* = .reply;
+            return error.VolumeRefused;
+        }
+    };
+    const proxy: proxy_uri.Proxy = .{
+        .kind = .trojan,
+        .raw = "trojan://fake@proxy.example:443",
+        .host = "proxy.example",
+        .port = 443,
+        .userinfo = "fake",
+        .query = "",
+        .transport = .tcp,
+    };
+    const io = std.testing.io;
+    var addresses: netutil.ProbeAddresses = .{};
+    var stage: util.Stage = .setup;
+
+    try std.testing.expectError(error.VolumeRefused, probeWithin(Fake.run, std.testing.allocator, io, proxy, util.VOLUME_TARGET, 5, null, &addresses, &stage, null));
+
+    const late = probeWithin(Fake.run, std.testing.allocator, io, proxy, util.VOLUME_TARGET, 0, null, &addresses, &stage, null);
+    try std.testing.expectError(error.Timeout, late);
+    try std.testing.expectEqual(error.VolumeStalled, volumeError(error.Timeout, stage));
+}
+
+test "probeLatency pins the first successful peer through a refused volume check" {
+    const Fake = struct {
+        const primary = Io.net.IpAddress.parse("192.0.2.1", 443) catch unreachable;
+        const fallback = Io.net.IpAddress.parse("192.0.2.2", 443) catch unreachable;
+
+        fn run(_: std.mem.Allocator, _: Io, _: proxy_uri.Proxy, target: util.Target, _: i128, _: ?[]const u8, addresses: ?*netutil.ProbeAddresses, stage: *util.Stage, dialed: ?*Io.net.IpAddress) !u64 {
+            const peers = addresses.?.resolved;
+            if (dialed) |out| {
+                try std.testing.expect(target.steady_reply == .trace);
+                try std.testing.expectEqual(@as(usize, 2), peers.len);
+                try std.testing.expect(peers[0].eql(&primary));
+                out.* = peers[1];
+                return 30;
+            }
+            try std.testing.expectEqual(@as(usize, 1), peers.len);
+            try std.testing.expect(peers[0].eql(&fallback));
+            if (target.steady_reply == .download) {
+                stage.* = .reply;
+                return error.VolumeRefused;
+            }
+            return 10;
+        }
+    };
+    var addresses = [_]Io.net.IpAddress{ Fake.primary, Fake.fallback };
+    var proxy: proxy_uri.Proxy = .{
+        .kind = .trojan,
+        .raw = "trojan://fake@proxy.example:443",
+        .host = "proxy.example",
+        .port = 443,
+        .userinfo = "fake",
+        .query = "",
+        .transport = .tcp,
+    };
+    const gpa = std.testing.allocator;
+    var stage: util.Stage = .setup;
+    var dialed: ?Io.net.IpAddress = null;
+    const latency = try probeLatencyWith(Fake.run, gpa, std.testing.io, proxy, 5, null, &addresses, null, true, &stage, &dialed);
+    try std.testing.expectEqual(@as(u64, 10), latency.median_ms);
+    try std.testing.expectEqual(@as(u64, 30), latency.max_ms);
+    try std.testing.expectEqual(util.Stage.reply, stage);
+    const chosen = dialed orelse return error.TestUnexpectedResult;
+    try std.testing.expect(chosen.eql(&Fake.fallback));
+    const line = try printedLine(gpa, &.{ .proxy = proxy, .raw = proxy.raw, .addresses = &addresses, .dialed = chosen }, false);
+    defer if (line.owned) gpa.free(line.text);
+    try std.testing.expectEqualStrings("trojan://fake@192.0.2.2:443?sni=proxy.example", line.text);
+
+    proxy.kind = .vless;
+    try std.testing.expectError(error.VolumeRefused, probeLatencyWith(Fake.run, gpa, std.testing.io, proxy, 5, null, &addresses, null, true, &stage, &dialed));
+    try std.testing.expect(dialed == null);
 }
 
 test "probeLatency returns a grouping DNS timeout before probing" {

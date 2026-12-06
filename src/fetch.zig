@@ -22,6 +22,8 @@ const FetchCtx = struct {
     url: []u8,
     body: ?[]u8 = null,
     err: ?anyerror = null,
+    /// Monotonic time the worker published its result; the waiter may wake later.
+    finished_at: i128 = 0,
     state: std.atomic.Value(FetchState) = .init(.running),
 };
 
@@ -35,6 +37,7 @@ fn destroyCtx(ctx: *FetchCtx) void {
 fn finishWorker(ctx: *FetchCtx) void {
     // Publish body/err first, then claim `.done`. If the waiter already abandoned,
     // we own cleanup; otherwise the waiter will join and free.
+    ctx.finished_at = netutil.monoNow(ctx.io);
     const prev = ctx.state.swap(.done, .acq_rel);
     if (prev == .abandoned) destroyCtx(ctx);
 }
@@ -59,20 +62,20 @@ fn fetchWorker(ctx: *FetchCtx) void {
         return;
     };
 
-    // Always store the body: a late joiner may still return success.
     ctx.body = body;
     finishWorker(ctx);
 }
 
-/// Download URL body with an overall wall-clock deadline.
-pub fn fetchUrl(gpa: std.mem.Allocator, io: Io, url: []const u8, timeout_secs: u32) ![]u8 {
+/// Download URL body before the supplied monotonic deadline.
+pub fn fetchUrl(gpa: std.mem.Allocator, io: Io, url: []const u8, deadline: i128) ![]u8 {
+    if (netutil.monoNow(io) >= deadline) return error.Timeout;
     const ctx = try createFetchCtx(gpa, io, url);
     const thread = std.Thread.spawn(.{}, fetchWorker, .{ctx}) catch |err| {
         destroyCtx(ctx);
         return err;
     };
 
-    return fetchUrlWait(io, ctx, thread, timeout_secs);
+    return fetchUrlWait(io, ctx, thread, deadline);
 }
 
 /// After join when the download finished first: take body/err and free ctx.
@@ -85,31 +88,24 @@ fn takeFinishedResult(ctx: *FetchCtx) ![]u8 {
     return body orelse error.EmptySubscriptionBody;
 }
 
-fn fetchUrlWait(io: Io, ctx: *FetchCtx, thread: std.Thread, timeout_secs: u32) ![]u8 {
-    // Slack on top of the nominal budget so a nearly-finished worker still wins.
-    const budget: i128 = @as(i128, timeout_secs) * std.time.ns_per_s + 250 * std.time.ns_per_ms;
-    return fetchUrlWaitBudget(io, ctx, thread, budget);
-}
-
-fn fetchUrlWaitBudget(io: Io, ctx: *FetchCtx, thread: std.Thread, budget: i128) ![]u8 {
-    const start = netutil.monoNow(io);
+fn fetchUrlWait(io: Io, ctx: *FetchCtx, thread: std.Thread, deadline: i128) ![]u8 {
     while (ctx.state.load(.acquire) != .done) {
-        if (netutil.monoNow(io) - start >= budget) {
-            // Claim abandon, or observe that the worker won with `.done`.
-            const prev = ctx.state.swap(.abandoned, .acq_rel);
-            if (prev == .done) {
-                thread.join();
-                return takeFinishedResult(ctx);
+        const remaining = deadline - netutil.monoNow(io);
+        if (remaining <= 0) {
+            // If still running, the worker owns cleanup; std.http has no timed request here.
+            if (ctx.state.swap(.abandoned, .acq_rel) != .done) {
+                thread.detach();
+                return error.Timeout;
             }
-            // Was `.running` — there is only one waiter, so the worker frees ctx.
-            // std.http has no cancel; do not touch ctx after this.
-            thread.detach();
-            return error.Timeout;
+            break;
         }
-        const pause: Io.Duration = .fromMilliseconds(50);
-        io.sleep(pause, .awake) catch {};
+        io.sleep(.fromNanoseconds(@intCast(@min(remaining, 50 * std.time.ns_per_ms))), .awake) catch {};
     }
     thread.join();
+    if (ctx.finished_at >= deadline) {
+        destroyCtx(ctx);
+        return error.Timeout;
+    }
     return takeFinishedResult(ctx);
 }
 
@@ -451,12 +447,37 @@ test "fetch handoff joins a completed worker and transfers body ownership" {
     const thread = try std.Thread.spawn(.{}, HandoffTestControl.complete, .{ ctx, &control });
     try control.finished.wait(io);
 
-    // Act: a zero budget still accepts an already-completed worker.
-    const body = try fetchUrlWaitBudget(io, ctx, thread, 0);
+    const body = try fetchUrlWait(io, ctx, thread, netutil.deadlineNs(io, 2));
     defer gpa.free(body);
 
     // Assert: the waiter owns only the returned body; ctx and URL were freed.
     try std.testing.expectEqualStrings(control.body, body);
+}
+
+test "fetch handoff keeps a body finished before the deadline when the waiter wakes late" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ctx = try createFetchCtx(gpa, io, "https://unused.test/sub");
+    var control: HandoffTestControl = .{ .body = "timely body" };
+    const thread = try std.Thread.spawn(.{}, HandoffTestControl.complete, .{ ctx, &control });
+    try control.finished.wait(io);
+    const deadline = ctx.finished_at + 1;
+    while (netutil.monoNow(io) < deadline) {}
+
+    const body = try fetchUrlWait(io, ctx, thread, deadline);
+    defer gpa.free(body);
+    try std.testing.expectEqualStrings(control.body, body);
+}
+
+test "fetch handoff discards a body finished at the deadline" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ctx = try createFetchCtx(gpa, io, "https://unused.test/sub");
+    var control: HandoffTestControl = .{ .body = "late body" };
+    const thread = try std.Thread.spawn(.{}, HandoffTestControl.complete, .{ ctx, &control });
+    try control.finished.wait(io);
+
+    try std.testing.expectError(error.Timeout, fetchUrlWait(io, ctx, thread, ctx.finished_at));
 }
 
 test "fetch handoff abandons on timeout and late worker frees its result" {
@@ -469,8 +490,9 @@ test "fetch handoff abandons on timeout and late worker frees its result" {
     try control.started.wait(io);
 
     // Act: timeout detaches without touching ctx again; then release the worker.
-    try std.testing.expectError(error.Timeout, fetchUrlWaitBudget(io, ctx, thread, 0));
+    const result = fetchUrlWait(io, ctx, thread, netutil.monoNow(io));
     control.release.set(io);
+    try std.testing.expectError(error.Timeout, result);
     try control.finished.wait(io);
 
     // Assert: finished is set after finishWorker, so the late body, URL, and ctx

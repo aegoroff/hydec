@@ -35,7 +35,9 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("build_options", options.createModule());
 
     b.installArtifact(exe);
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("LICENSE.quicz.txt"), .bin, "LICENSE.quicz.txt").step);
+    for ([_][]const u8{ "LICENSE.txt", "LICENSE.quicz.txt" }) |license| {
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path(license), .bin, license).step);
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

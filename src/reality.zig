@@ -759,7 +759,7 @@ fn connect(
     sni: []const u8,
     pbk_b64: []const u8,
     sid_hex: []const u8,
-    timeout_secs: u32,
+    deadline: i128,
     bind: ?[]const u8,
     addresses: ?*netutil.ProbeAddresses,
     stage: *util.Stage,
@@ -790,24 +790,17 @@ fn connect(
     // Also patches the sealed session id into hello_raw[39..].
     const auth_key = try sealSessionId(&session_id, hello_raw[0..hello_len], &client_random, &kp.secret_key, &server_pub);
 
-    const dial_start = netutil.monoNow(io);
-    // Absolute read deadline from dial_start so poll matches DeadlineShutdown
-    // (remainingTimeoutNs below). Post-connect deadlineNs would be later by
-    // dial_duration and could allow ~2× timeout if the watchdog were disarmed.
-    const read_deadline_ns = dial_start + @as(i128, timeout_secs) * std.time.ns_per_s;
     stage.* = .connect;
     rc.* = .{
-        .stream = try netutil.connectHostPortWithAddresses(io, host, port, timeout_secs, bind, addresses, dialed),
+        .stream = try netutil.connectHostPortUntil(io, host, port, deadline, bind, addresses, dialed),
         .io = io,
         .open = true,
-        .read_deadline_ns = read_deadline_ns,
+        .read_deadline_ns = deadline,
     };
     errdefer rc.deinit();
     stage.* = .handshake;
 
-    const remain = netutil.remainingTimeoutNs(dial_start, io, timeout_secs);
-    if (remain == 0) return error.Timeout;
-    rc.deadline_guard = try netutil.DeadlineShutdown.arm(io, rc.stream, remain, &rc.deadline_done, &rc.deadline_fired);
+    rc.deadline_guard = try netutil.DeadlineShutdown.armUntil(io, rc.stream, deadline, &rc.deadline_done, &rc.deadline_fired);
 
     rc.stream_reader = rc.stream.reader(io, &rc.sock_rbuf);
     rc.stream_writer = rc.stream.writer(io, &rc.sock_wbuf);
@@ -1024,7 +1017,7 @@ pub fn probeVless(
     sid: []const u8,
     transport: Transport,
     target: util.Target,
-    timeout_secs: u32,
+    deadline: i128,
     bind: ?[]const u8,
     addresses: ?*netutil.ProbeAddresses,
     stage: *util.Stage,
@@ -1036,7 +1029,7 @@ pub fn probeVless(
     const start = netutil.monoNow(io);
     const rc = try gpa.create(RealityConn);
     defer gpa.destroy(rc);
-    try connect(rc, io, host, port, sni_use, pbk, sid, timeout_secs, bind, addresses, stage, dialed);
+    try connect(rc, io, host, port, sni_use, pbk, sid, deadline, bind, addresses, stage, dialed);
     defer rc.deinit();
     stage.* = .tunnel;
 
@@ -2895,7 +2888,7 @@ test "connect completes a full REALITY handshake" {
     {
         defer thread.join();
         var stage: util.Stage = .setup;
-        try connect(&rc, io, "127.0.0.1", server.socket.address.getPort(), "example.com", pbk, "", 2, null, null, &stage, null);
+        try connect(&rc, io, "127.0.0.1", server.socket.address.getPort(), "example.com", pbk, "", netutil.deadlineNs(io, 2), null, null, &stage, null);
         connected = true;
         try std.testing.expect(rc.conn.app_phase);
         try std.testing.expectEqual(util.Stage.handshake, stage);

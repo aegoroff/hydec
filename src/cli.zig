@@ -189,12 +189,12 @@ fn freeCollectedArgs(gpa: std.mem.Allocator, args: []const []const u8) void {
     gpa.free(args);
 }
 
-fn addTimeoutOption(cmd: *zig_cli.BaseCommand) !*zig_cli.BaseCommand {
+fn addTimeoutOption(cmd: *zig_cli.BaseCommand, description: []const u8) !*zig_cli.BaseCommand {
     return cmd.addOption(
         zig_cli.Option.init(
             "timeout",
             "timeout",
-            "Per-proxy probe timeout in seconds (default: 5)",
+            description,
             .int,
         ).withShort('t'),
     );
@@ -248,13 +248,13 @@ fn buildRoot(gpa: std.mem.Allocator, description: []const u8) !*zig_cli.BaseComm
         _ = try best.addArgument(
             zig_cli.Argument.init("URI", "Subscription URL (HTTPS, base64 body)", .string).withRequired(true),
         );
-        _ = try addTimeoutOption(best);
+        _ = try addTimeoutOption(best, "Timeout in seconds for the download, each DNS lookup, and each probe attempt (default: 5)");
         _ = try addInterfaceOption(best);
         _ = try best.addOption(
             zig_cli.Option.init(
                 "verbose",
                 "verbose",
-                "Log each probe result to stderr",
+                "Log OK/FAIL for each completed candidate to stderr (Testing is debug-only)",
                 .bool,
             ).withShort('v'),
         );
@@ -298,7 +298,7 @@ fn buildRoot(gpa: std.mem.Allocator, description: []const u8) !*zig_cli.BaseComm
         _ = try ping.addArgument(
             zig_cli.Argument.init("PROXY", "Full proxy URI (ss://, trojan://, vless://, hy2://, hysteria2://)", .string).withRequired(true),
         );
-        _ = try addTimeoutOption(ping);
+        _ = try addTimeoutOption(ping, "Timeout in seconds for each probe attempt (default: 5)");
         _ = try addInterfaceOption(ping);
         _ = try addCheckVolumeOption(ping);
         _ = ping.setAction(onPing);

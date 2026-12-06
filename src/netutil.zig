@@ -45,13 +45,7 @@ pub const ProbeAddresses = struct {
             const n = queue.getUncancelable(io, &results, 0) catch {
                 future.await(io) catch return;
                 self.resolved = self.storage[0..count];
-                const peer = connected orelse return;
-                for (self.resolved, 0..) |address, index| {
-                    if (address.eql(&peer)) {
-                        promoteAddress(self.resolved, index);
-                        break;
-                    }
-                }
+                if (connected) |peer| promoteWinner(self.resolved, peer);
                 return;
             };
             if (n == 0) return;
@@ -78,10 +72,24 @@ pub fn connectHostPortWithAddresses(
     addresses: ?*ProbeAddresses,
     dialed: ?*Io.net.IpAddress,
 ) !Io.net.Stream {
+    return connectHostPortUntil(io, host, port, deadlineNs(io, timeout_secs), bind, addresses, dialed);
+}
+
+/// Resolve and dial within an existing monotonic deadline.
+pub fn connectHostPortUntil(
+    io: Io,
+    host: []const u8,
+    port: u16,
+    deadline: i128,
+    bind: ?[]const u8,
+    addresses: ?*ProbeAddresses,
+    dialed: ?*Io.net.IpAddress,
+) !Io.net.Stream {
+    if (monoNow(io) >= deadline) return error.Timeout;
     if (addresses) |cache| {
         const resolved = cache.resolved;
         if (resolved.len > 0) {
-            const stream = try connectAddressesUntil(io, resolved, deadlineNs(io, timeout_secs), bind);
+            const stream = try connectAddressesUntil(io, resolved, deadline, bind);
             // promoteAddress left the peer that connected at index 0.
             saveDialed(dialed, resolved[0]);
             return stream;
@@ -92,13 +100,13 @@ pub fn connectHostPortWithAddresses(
     // use a non-blocking connect + poll. Hostnames resolve via DNS then use the
     // same timed IP dial against a shared absolute deadline.
     if (Io.net.IpAddress.parse(host, port)) |addr| {
-        const stream = try connectIpTimed(io, addr, timeout_secs, bind);
+        const stream = try connectIpUntil(io, addr, deadline, bind);
         setTcpNoDelay(stream);
         saveDialed(dialed, addr);
         return stream;
     } else |_| {}
 
-    return connectHostnameTimed(io, host, port, timeout_secs, bind, addresses, dialed);
+    return connectHostnameUntil(io, host, port, deadline, bind, addresses, dialed);
 }
 
 fn saveDialed(dialed: ?*Io.net.IpAddress, address: Io.net.IpAddress) void {
@@ -115,15 +123,21 @@ fn connectAddressesUntil(
     bind: ?[]const u8,
 ) !Io.net.Stream {
     if (addresses.len > MAX_RACED_ADDRESSES) return error.TooManyResolvedAddresses;
-    const stream = if (builtin.target.os.tag == .windows) blk: {
+    const winner = try connectAddressSourceUntil(io, .{ .resolved = addresses }, deadline, bind);
+    promoteWinner(addresses, winner.address);
+    return winner.stream;
+}
+
+fn connectAddressSourceUntil(io: Io, source: AddressSource, deadline: i128, bind: ?[]const u8) !AddressWinner {
+    const winner = if (builtin.target.os.tag == .windows) blk: {
         var race: WindowsAddressRace = .{ .io = io };
-        break :blk try raceAddresses(&race, addresses, deadline);
+        break :blk try raceAddressSource(&race, source, deadline);
     } else blk: {
         var race: PosixAddressRace = .{ .io = io, .bind = bind };
-        break :blk try raceAddresses(&race, addresses, deadline);
+        break :blk try raceAddressSource(&race, source, deadline);
     };
-    setTcpNoDelay(stream);
-    return stream;
+    setTcpNoDelay(winner.stream);
+    return winner;
 }
 
 fn promoteAddress(addresses: []Io.net.IpAddress, index: usize) void {
@@ -133,14 +147,86 @@ fn promoteAddress(addresses: []Io.net.IpAddress, index: usize) void {
     addresses[0] = chosen;
 }
 
-/// Start another address every 250 ms without cancelling attempts already in flight.
-/// The address that connected is moved to index 0.
-fn raceAddresses(race: anytype, addresses: []Io.net.IpAddress, deadline: i128) !Io.net.Stream {
+const DNS_POLL_INTERVAL_NS: u64 = 5 * std.time.ns_per_ms;
+
+const LookupAddresses = struct {
+    io: Io,
+    queue: *Io.Queue(Io.net.HostName.LookupResult),
+    cache: ?*ProbeAddresses = null,
+    cached_count: usize = 0,
+    closed: bool = false,
+    saw_address: bool = false,
+
+    fn next(self: *LookupAddresses) ?Io.net.IpAddress {
+        if (self.closed) return null;
+        while (true) {
+            var result: [1]Io.net.HostName.LookupResult = undefined;
+            const n = self.queue.getUncancelable(self.io, &result, 0) catch {
+                self.closed = true;
+                return null;
+            };
+            if (n == 0) return null;
+            if (result[0] == .address) {
+                const address = result[0].address;
+                self.saw_address = true;
+                if (self.cache) |cache| cache.record(&self.cached_count, &.{address});
+                return address;
+            }
+        }
+    }
+};
+
+const AddressSource = union(enum) {
+    resolved: []const Io.net.IpAddress,
+    lookup: *LookupAddresses,
+
+    fn exhausted(self: AddressSource) bool {
+        return switch (self) {
+            .resolved => |addresses| addresses.len == 0,
+            .lookup => |lookup| lookup.closed,
+        };
+    }
+
+    fn next(self: *AddressSource) ?Io.net.IpAddress {
+        return switch (self.*) {
+            .resolved => |*addresses| if (addresses.len == 0) null else blk: {
+                const address = addresses.*[0];
+                addresses.* = addresses.*[1..];
+                break :blk address;
+            },
+            .lookup => |lookup| lookup.next(),
+        };
+    }
+
+    /// Nap until DNS may have queued another address. A resolved list never waits.
+    fn wait(self: AddressSource, ns: i128) void {
+        switch (self) {
+            .resolved => {},
+            .lookup => |lookup| lookup.io.sleep(.fromNanoseconds(@intCast(ns)), .awake) catch {},
+        }
+    }
+};
+
+const AddressWinner = struct { stream: Io.net.Stream, address: Io.net.IpAddress };
+
+fn promoteWinner(addresses: []Io.net.IpAddress, peer: Io.net.IpAddress) void {
+    for (addresses, 0..) |address, index| {
+        if (address.eql(&peer)) {
+            promoteAddress(addresses, index);
+            return;
+        }
+    }
+}
+
+/// Stagger new attempts without cancelling those already in flight. Read DNS
+/// non-blockingly whenever another attempt can start.
+fn raceAddressSource(race: anytype, input: AddressSource, deadline: i128) !AddressWinner {
+    var source = input;
     var active: [MAX_RACED_ADDRESSES]bool = @splat(false);
+    var peers: [MAX_RACED_ADDRESSES]Io.net.IpAddress = undefined;
     var active_count: usize = 0;
-    var started: usize = 0;
     var next_start = race.now();
-    var last_err: anyerror = error.UnknownHostName;
+    var last_err: ?anyerror = null;
     defer for (active, 0..) |is_active, i| {
         if (is_active) race.cancel(i);
     };
@@ -148,43 +234,51 @@ fn raceAddresses(race: anytype, addresses: []Io.net.IpAddress, deadline: i128) !
     while (true) {
         const now = race.now();
         if (now >= deadline) {
-            if (active_count > 0) return error.ConnectTimeout;
-            if (started < addresses.len) return error.Timeout;
-            return last_err;
+            // Check for a queued candidate or DNS closure without waiting or
+            // starting another connect after the deadline.
+            if (active_count > 0 or source.next() != null) return error.ConnectTimeout;
+            if (!source.exhausted()) return error.Timeout;
+            return last_err orelse error.NoAddressReturned;
         }
 
-        if (started < addresses.len and (active_count == 0 or now >= next_start)) {
-            const index = started;
-            started += 1;
-            if (race.start(index, addresses[index])) |immediate| {
-                if (immediate) |stream| {
-                    promoteAddress(addresses, index);
-                    return stream;
+        if (active_count < active.len and (active_count == 0 or now >= next_start)) {
+            if (source.next()) |address| {
+                const index = std.mem.indexOfScalar(bool, &active, false).?;
+                if (race.start(index, address)) |immediate| {
+                    if (immediate) |stream| return .{ .stream = stream, .address = address };
+                    active[index] = true;
+                    peers[index] = address;
+                    active_count += 1;
+                    next_start = race.now() + ADDRESS_START_DELAY_NS;
+                } else |err| {
+                    last_err = err;
+                    next_start = race.now();
                 }
-                active[index] = true;
-                active_count += 1;
-                next_start = @min(deadline, race.now() + ADDRESS_START_DELAY_NS);
-            } else |err| {
-                last_err = err;
-                next_start = race.now();
+                continue;
             }
-            continue;
         }
 
+        if (active_count == 0 and source.exhausted()) return last_err orelse error.NoAddressReturned;
+        // If DNS hasn't delivered the next address yet, cap the socket wait so
+        // that a pending connect cannot hide newly queued results until deadline.
+        const wait_until = if (source.exhausted() or active_count == active.len)
+            deadline
+        else if (active_count > 0 and now < next_start)
+            @min(deadline, next_start)
+        else
+            @min(deadline, now + DNS_POLL_INTERVAL_NS);
+        const remaining = wait_until - race.now();
+        if (remaining <= 0) continue;
         if (active_count == 0) {
-            if (started == addresses.len) return last_err;
+            source.wait(remaining);
             continue;
         }
-        const wait_until = if (started < addresses.len) next_start else deadline;
-        const wait_now = race.now();
-        if (wait_now >= wait_until) continue;
-        const timeout_ms: i32 = @intCast(@min(@divTrunc(wait_until - wait_now, std.time.ns_per_ms), std.math.maxInt(i32)));
-        if (try race.wait(active[0..started], timeout_ms)) |index| {
+        const timeout_ms: i32 = @intCast(@min(@divTrunc(remaining, std.time.ns_per_ms), std.math.maxInt(i32)));
+        if (try race.wait(&active, timeout_ms)) |index| {
             active[index] = false;
             active_count -= 1;
             if (race.finish(index)) |stream| {
-                promoteAddress(addresses, index);
-                return stream;
+                return .{ .stream = stream, .address = peers[index] };
             } else |err| {
                 race.cancel(index);
                 last_err = err;
@@ -194,22 +288,16 @@ fn raceAddresses(race: anytype, addresses: []Io.net.IpAddress, deadline: i128) !
     }
 }
 
-/// How long the resolver poll loop naps between non-blocking queue reads.
-/// Small enough that DNS latency dominates it, large enough that dozens of host
-/// workers waiting at once cost nothing measurable.
-const DNS_POLL_INTERVAL_NS: u64 = 5 * std.time.ns_per_ms;
-
-fn connectHostnameTimed(
+fn connectHostnameUntil(
     io: Io,
     host: []const u8,
     port: u16,
-    timeout_secs: u32,
+    deadline: i128,
     bind: ?[]const u8,
     cache: ?*ProbeAddresses,
     dialed: ?*Io.net.IpAddress,
 ) !Io.net.Stream {
     const hostname = try Io.net.HostName.init(host);
-    const deadline = deadlineNs(io, timeout_secs);
 
     var canonical_name_buffer: [Io.net.HostName.max_len]u8 = undefined;
     // Buffer results while dialing. The resolver closes the queue before returning.
@@ -240,60 +328,19 @@ fn connectHostnameTimed(
         while (lookup_queue.getOneUncancelable(io)) |_| {} else |_| {}
     }
 
-    var cached_count: usize = 0;
+    var lookup: LookupAddresses = .{ .io = io, .queue = &lookup_queue, .cache = cache };
     var connected: ?Io.net.IpAddress = null;
-    defer if (cache) |addresses| addresses.cacheCompletedLookup(io, &lookup_queue, &lookup_future, cached_count, connected);
-    var last_err: anyerror = error.UnknownHostName;
-    var saw_address = false;
+    defer if (cache) |addresses| addresses.cacheCompletedLookup(io, &lookup_queue, &lookup_future, lookup.cached_count, connected);
 
-    while (true) {
-        // Poll with `min = 0` (guaranteed not to block) and nap against the absolute
-        // deadline, so a hung resolver cannot stall past `timeout_secs`. A blocking
-        // `getOne` has no deadline of its own, and racing it against a sleeper task
-        // would again depend on that task actually getting a unit of concurrency.
-        var results: [8]Io.net.HostName.LookupResult = undefined;
-        const n = lookup_queue.getUncancelable(io, &results, 0) catch |err| switch (err) {
-            error.Closed => {
-                if (saw_address) {
-                    // Addresses were tried; connect failures beat lookup status.
-                    lookup_future.await(io) catch {};
-                    return last_err;
-                }
-                // No addresses: surface the real DNS/lookup error (do not keep the
-                // UnknownHostName placeholder when await carries NameServerFailure etc.).
-                lookup_future.await(io) catch |lookup_err| return lookup_err;
-                return error.NoAddressReturned;
-            },
-        };
-
-        if (n == 0) {
-            const now = monoNow(io);
-            if (now >= deadline) return if (saw_address) last_err else error.Timeout;
-            const nap = @min(DNS_POLL_INTERVAL_NS, @as(u64, @intCast(deadline - now)));
-            io.sleep(.fromNanoseconds(nap), .awake) catch {};
-            continue;
-        }
-
-        var addresses: [8]Io.net.IpAddress = undefined;
-        var address_count: usize = 0;
-        for (results[0..n]) |dns_result| switch (dns_result) {
-            .canonical_name => {},
-            .address => |address| {
-                addresses[address_count] = address;
-                address_count += 1;
-            },
-        };
-        if (address_count == 0) continue;
-        saw_address = true;
-        if (cache) |addresses_cache| addresses_cache.record(&cached_count, addresses[0..address_count]);
-        if (connectAddressesUntil(io, addresses[0..address_count], deadline, bind)) |stream| {
-            connected = addresses[0];
-            saveDialed(dialed, addresses[0]);
-            return stream;
-        } else |err| {
-            last_err = err;
-        }
-    }
+    const winner = connectAddressSourceUntil(io, .{ .lookup = &lookup }, deadline, bind) catch |err| {
+        // If DNS produced no candidates, report its actual error. Once a TCP
+        // attempt has been made, its failure takes precedence over lookup status.
+        if (lookup.closed and !lookup.saw_address) try lookup_future.await(io);
+        return err;
+    };
+    connected = winner.address;
+    saveDialed(dialed, winner.address);
+    return winner.stream;
 }
 
 /// Resolve every address of `host` into `out`, giving up at `deadline`.
@@ -308,7 +355,7 @@ pub fn resolveAllUntil(
     const hostname = try Io.net.HostName.init(host);
     if (monoNow(io) >= deadline) return error.Timeout;
 
-    // Same reasons as `connectHostnameTimed`: only `concurrent` can be bounded by
+    // Same reasons as `connectHostnameUntil`: only `concurrent` can be bounded by
     // `deadline` and cancelled. The queue must also be drained while `lookup` runs:
     // it blocks on a full queue whatever its documented capacity guarantee says.
     var lookup_buffer: [32]Io.net.HostName.LookupResult = undefined;
@@ -407,11 +454,11 @@ test "address race keeps the first connect alive after starting the next" {
     };
 
     var race: FakeRace = .{};
-    var addresses = [_]Io.net.IpAddress{
+    const addresses = [_]Io.net.IpAddress{
         .{ .ip4 = .loopback(1) },
         .{ .ip4 = .loopback(2) },
     };
-    _ = try raceAddresses(&race, &addresses, 5 * std.time.ns_per_s);
+    _ = try raceAddressSource(&race, .{ .resolved = &addresses }, 5 * std.time.ns_per_s);
 
     try std.testing.expectEqual(@as(usize, 2), race.started);
     try std.testing.expectEqual(@as(i128, 350 * std.time.ns_per_ms), race.now_ns);
@@ -446,13 +493,148 @@ test "address race returns the last refusal when no attempts remain" {
     };
 
     var race: FakeRace = .{};
-    var addresses = [_]Io.net.IpAddress{
+    const addresses = [_]Io.net.IpAddress{
         .{ .ip4 = .loopback(1) },
         .{ .ip4 = .loopback(2) },
     };
-    try std.testing.expectError(error.ConnectionRefused, raceAddresses(&race, &addresses, 5 * std.time.ns_per_s));
+    try std.testing.expectError(error.ConnectionRefused, raceAddressSource(&race, .{ .resolved = &addresses }, 5 * std.time.ns_per_s));
     try std.testing.expectEqual(@as(usize, 2), race.started);
     try std.testing.expectEqual(@as(i128, 0), race.now_ns);
+}
+
+test "address race distinguishes DNS wait from TCP exhaustion at the deadline" {
+    const FakeRace = struct {
+        now_ns: i128 = 0,
+        started: usize = 0,
+
+        fn now(self: *@This()) i128 {
+            return self.now_ns;
+        }
+
+        fn start(self: *@This(), _: usize, _: Io.net.IpAddress) !?Io.net.Stream {
+            self.started += 1;
+            self.now_ns = 1;
+            return error.ConnectionRefused;
+        }
+
+        fn wait(_: *@This(), _: []const bool, _: i32) !?usize {
+            unreachable;
+        }
+
+        fn finish(_: *@This(), _: usize) !Io.net.Stream {
+            unreachable;
+        }
+
+        fn cancel(_: *@This(), _: usize) void {
+            unreachable;
+        }
+    };
+
+    const io = std.testing.io;
+    const first: Io.net.HostName.LookupResult = .{ .address = .{ .ip4 = .loopback(1) } };
+    const second: Io.net.HostName.LookupResult = .{ .address = .{ .ip4 = .loopback(2) } };
+    const cases = .{
+        .{ false, false, error.Timeout },
+        .{ true, false, error.ConnectionRefused },
+        .{ true, true, error.ConnectTimeout },
+    };
+    inline for (cases) |case| {
+        var buffer: [2]Io.net.HostName.LookupResult = undefined;
+        var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buffer);
+        try queue.putOneUncancelable(io, first);
+        if (case[1]) try queue.putOneUncancelable(io, second);
+        if (case[0]) queue.close(io);
+        var lookup: LookupAddresses = .{ .io = io, .queue = &queue };
+        var race: FakeRace = .{};
+
+        try std.testing.expectError(case[2], raceAddressSource(&race, .{ .lookup = &lookup }, 1));
+        try std.testing.expectEqual(@as(usize, 1), race.started);
+    }
+}
+
+test "late DNS address races the first connect under the original deadline" {
+    const FakeRace = struct {
+        const dns_arrival = 303 * std.time.ns_per_ms;
+        const first_ready = 900 * std.time.ns_per_ms;
+        const late_ready = 325 * std.time.ns_per_ms;
+        const late: Io.net.IpAddress = .{ .ip6 = .loopback(443) };
+
+        queue: *Io.Queue(Io.net.HostName.LookupResult),
+        now_ns: i128 = 0,
+        late_started_at: ?i128 = null,
+        cancelled: [2]bool = @splat(false),
+
+        fn now(self: *@This()) i128 {
+            return self.now_ns;
+        }
+
+        fn start(self: *@This(), index: usize, address: Io.net.IpAddress) !?Io.net.Stream {
+            if (address.eql(&late)) {
+                try std.testing.expectEqual(@as(usize, 1), index);
+                self.late_started_at = self.now_ns;
+            }
+            return null;
+        }
+
+        fn wait(self: *@This(), active: []const bool, timeout_ms: i32) !?usize {
+            try std.testing.expect(active[0]);
+            const previous = self.now_ns;
+            const ready: i128 = if (active[1]) late_ready else first_ready;
+            self.now_ns = @min(ready, previous + @as(i128, timeout_ms) * std.time.ns_per_ms);
+            if (previous < dns_arrival and self.now_ns >= dns_arrival) {
+                // DNS enqueues a result but cannot wake a socket-only wait.
+                try self.queue.putOneUncancelable(std.testing.io, .{ .address = late });
+                self.queue.close(std.testing.io);
+            }
+            return if (self.now_ns == ready) (if (active[1]) 1 else 0) else null;
+        }
+
+        fn finish(_: *@This(), index: usize) !Io.net.Stream {
+            try std.testing.expectEqual(@as(usize, 1), index);
+            return undefined;
+        }
+
+        fn cancel(self: *@This(), index: usize) void {
+            self.cancelled[index] = true;
+        }
+    };
+
+    const io = std.testing.io;
+    for ([_]i128{ 450 * std.time.ns_per_ms, 310 * std.time.ns_per_ms }) |deadline| {
+        var buffer: [2]Io.net.HostName.LookupResult = undefined;
+        var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buffer);
+        try queue.putOneUncancelable(io, .{ .address = .{ .ip4 = .loopback(443) } });
+        var lookup: LookupAddresses = .{ .io = io, .queue = &queue };
+        var race: FakeRace = .{ .queue = &queue };
+        const result = raceAddressSource(&race, .{ .lookup = &lookup }, deadline);
+        if (deadline > FakeRace.late_ready) {
+            const winner = try result;
+            try std.testing.expect(winner.address.eql(&FakeRace.late));
+            try std.testing.expectEqual(@as(i128, FakeRace.late_ready), race.now_ns);
+            try std.testing.expect(!race.cancelled[1]);
+        } else {
+            try std.testing.expectError(error.ConnectTimeout, result);
+            try std.testing.expectEqual(deadline, race.now_ns);
+            try std.testing.expect(race.cancelled[1]);
+        }
+        const started_at = race.late_started_at orelse return error.TestUnexpectedResult;
+        try std.testing.expect(started_at >= FakeRace.dns_arrival);
+        try std.testing.expect(started_at <= FakeRace.dns_arrival + DNS_POLL_INTERVAL_NS);
+        try std.testing.expect(race.cancelled[0]);
+    }
+}
+
+test "hostname dial connects to a loopback listener and reports the winning peer" {
+    const io = std.testing.io;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    var dialed: Io.net.IpAddress = undefined;
+    const stream = try connectHostPortUntil(io, "localhost", port, deadlineNs(io, 2), null, null, &dialed);
+    defer stream.close(io);
+    const expected: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    try std.testing.expect(dialed.eql(&expected));
 }
 
 test "hostname dial uses supplied addresses without resolving again" {
@@ -572,15 +754,6 @@ test "bindToDevice rejects over-long interface name without calling setsockopt" 
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // 16 chars == IFNAMSIZ: rejected before setsockopt, so a bogus fd is safe.
     try std.testing.expectError(error.InterfaceNameTooLong, bindToDevice(0, "0123456789abcdef"));
-}
-
-fn connectIpTimed(
-    io: Io,
-    address: Io.net.IpAddress,
-    timeout_secs: u32,
-    bind: ?[]const u8,
-) !Io.net.Stream {
-    return connectIpUntil(io, address, deadlineNs(io, timeout_secs), bind);
 }
 
 fn connectIpUntil(
@@ -1191,12 +1364,23 @@ pub const DeadlineShutdown = struct {
         done: *std.atomic.Value(bool),
         fired: *std.atomic.Value(bool),
     ) !DeadlineShutdown {
+        return armUntil(io, stream, monoNow(io) + timeout_ns, done, fired);
+    }
+
+    pub fn armUntil(
+        io: Io,
+        stream: Io.net.Stream,
+        deadline: i128,
+        done: *std.atomic.Value(bool),
+        fired: *std.atomic.Value(bool),
+    ) !DeadlineShutdown {
+        if (monoNow(io) >= deadline) return error.Timeout;
         done.* = std.atomic.Value(bool).init(false);
         fired.* = std.atomic.Value(bool).init(false);
         const state = try std.heap.c_allocator.create(State);
         state.* = .{};
         errdefer std.heap.c_allocator.destroy(state);
-        const thread = try std.Thread.spawn(.{ .stack_size = STACK_SIZE }, watchdog, .{ io, stream, timeout_ns, done, fired, state });
+        const thread = try std.Thread.spawn(.{ .stack_size = STACK_SIZE }, watchdog, .{ io, stream, deadline, done, fired, state });
         return .{ .io = io, .state = state, .done = done, .fired = fired, .thread = thread };
     }
 
@@ -1210,14 +1394,14 @@ pub const DeadlineShutdown = struct {
     fn watchdog(
         io: Io,
         stream: Io.net.Stream,
-        timeout_ns: u64,
+        deadline: i128,
         done: *std.atomic.Value(bool),
         fired: *std.atomic.Value(bool),
         state: *State,
     ) void {
         state.started.set(io);
-        state.wake.waitTimeout(io, .{ .duration = .{
-            .raw = .fromNanoseconds(timeout_ns),
+        state.wake.waitTimeout(io, .{ .deadline = .{
+            .raw = .fromNanoseconds(@intCast(deadline)),
             .clock = .awake,
         } }) catch |err| switch (err) {
             error.Timeout => {},
@@ -1272,14 +1456,6 @@ pub fn classifyIoErr(err: anyerror, writer_err: ?anyerror, reader_err: ?anyerror
     return classifyDeadlineErr(cause, fired);
 }
 
-/// Whole seconds left of `timeout_secs` since `start_ns`, rounded up so a partial
-/// second still buys an attempt. Zero once the budget is spent.
-pub fn remainingTimeoutSecs(start_ns: i128, io: Io, timeout_secs: u32) u32 {
-    const ns = remainingTimeoutNs(start_ns, io, timeout_secs);
-    if (ns == 0) return 0;
-    return @intCast((ns + std.time.ns_per_s - 1) / std.time.ns_per_s);
-}
-
 /// Flush a TLS write all the way to the wire.
 ///
 /// Zig's TLS client only encrypts into the socket writer's buffer — `Client.flush`
@@ -1288,6 +1464,16 @@ pub fn remainingTimeoutSecs(start_ns: i128, io: Io, timeout_secs: u32) u32 {
 pub fn flushTls(tls_writer: *Io.Writer, socket_writer: *Io.Writer) !void {
     try tls_writer.flush();
     try socket_writer.flush();
+}
+
+test "expired dial deadline is not renewed for cached, literal, or unresolved hosts" {
+    const io = std.testing.io;
+    var cache: ProbeAddresses = .{};
+    _ = try cache.resolve(io, "127.0.0.1", 443, deadlineNs(io, 1));
+    const expired = monoNow(io);
+    try std.testing.expectError(error.Timeout, connectHostPortUntil(io, "localhost", 443, expired, null, &cache, null));
+    try std.testing.expectError(error.Timeout, connectHostPortUntil(io, "127.0.0.1", 443, expired, null, null, null));
+    try std.testing.expectError(error.Timeout, connectHostPortUntil(io, "localhost", 443, expired, null, null, null));
 }
 
 test "DeadlineShutdown disarm interrupts a pending watchdog wait" {
@@ -1308,37 +1494,50 @@ test "DeadlineShutdown disarm interrupts a pending watchdog wait" {
 }
 
 test "DeadlineShutdown unblocks a blocking read on a silent peer" {
-    // Arrange: a loopback peer that accepts and then says nothing until released.
     const io = std.testing.io;
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
-    var release = std.atomic.Value(bool).init(false);
-    const Peer = struct {
-        fn run(s: *Io.net.Server, rel: *std.atomic.Value(bool)) void {
-            const conn = s.accept(std.testing.io) catch return;
-            defer conn.close(std.testing.io);
-            while (!rel.load(.acquire)) std.testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-        }
-    };
-    const peer = try std.Thread.spawn(.{}, Peer.run, .{ &server, &release });
-    defer {
-        release.store(true, .release);
-        peer.join();
-    }
     const stream = try connectHostPortWithAddresses(io, "127.0.0.1", server.socket.address.getPort(), 2, null, null, null);
     defer stream.close(io);
     var rbuf: [16]u8 = undefined;
     var r = stream.reader(io, &rbuf);
+    var byte: [1]u8 = undefined;
+
+    const Result = union(enum) {
+        accept: Io.net.Server.AcceptError!Io.net.Stream,
+        read: Io.Reader.Error!void,
+        timeout: Io.Cancelable!void,
+    };
+    var results: [2]Result = undefined;
+    var select = Io.Select(Result).init(io, &results);
+    defer while (select.cancel()) |result| switch (result) {
+        .accept => |accepted| if (accepted) |conn| conn.close(io) else |_| {},
+        .read, .timeout => {},
+    };
+    // Independent of the watchdog: fail and cancel either blocked operation.
+    try select.concurrent(.timeout, Io.sleep, .{ io, .fromSeconds(2), .awake });
+    try select.concurrent(.accept, Io.net.Server.accept, .{ &server, io });
+    const peer = switch (try select.await()) {
+        .accept => |accepted| try accepted,
+        .timeout => return error.AcceptTimedOut,
+        .read => unreachable,
+    };
+    defer peer.close(io);
+
     var done = std.atomic.Value(bool).init(false);
     var fired = std.atomic.Value(bool).init(false);
     const start = monoNow(io);
-
-    // Act: no poll first, so only the watchdog can end this read.
-    var guard = try DeadlineShutdown.arm(io, stream, 200 * std.time.ns_per_ms, &done, &fired);
-    var byte: [1]u8 = undefined;
-    const result = r.interface.readSliceAll(&byte);
-    guard.disarm();
+    const result = blk: {
+        var guard = try DeadlineShutdown.armUntil(io, stream, start + 200 * std.time.ns_per_ms, &done, &fired);
+        defer guard.disarm();
+        try select.concurrent(.read, Io.Reader.readSliceAll, .{ &r.interface, &byte });
+        switch (try select.await()) {
+            .read => |result| break :blk result,
+            .timeout => return error.ReadTimedOut,
+            .accept => unreachable,
+        }
+    };
 
     // Assert
     try std.testing.expectError(error.EndOfStream, result);

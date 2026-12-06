@@ -119,6 +119,7 @@ pub const Options = struct {
             io: std.Io,
             lock: *std.Io.RwLock,
             bundle: *Certificate.Bundle,
+            deadline: i128,
         },
     },
     /// Protocol names to offer in ALPN, in preference order. Empty disables ALPN.
@@ -200,7 +201,8 @@ pub const InitError = error{
     NotSquare,
     NonCanonical,
     WeakPublicKey,
-} || std.Io.Writer.Error || std.Io.Reader.ShortError || std.Io.Cancelable;
+    Timeout,
+} || std.Io.Writer.Error || std.Io.Reader.ShortError || std.Io.Cancelable || std.Io.ConcurrentError;
 
 fn parseApplicationProtocol(extd: []const u8, offered: []const []const u8, out: *[255]u8) InitError!u8 {
     if (extd.len < 3) return error.TlsIllegalParameter;
@@ -747,8 +749,10 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                     break :cert;
                                 },
                                 .bundle => |ca| if (verify: {
+                                    try ca_bundle.checkDeadline(ca.io, ca.deadline);
                                     try ca.lock.lockShared(ca.io);
                                     defer ca.lock.unlockShared(ca.io);
+                                    try ca_bundle.checkDeadline(ca.io, ca.deadline);
                                     break :verify ca.bundle.verify(subject, now_sec);
                                 }) {
                                     handshake_state = .trust_chain_established;
@@ -1691,28 +1695,78 @@ const CertificatePublicKey = struct {
     }
 };
 
+const ca_bundle = @import("ca_bundle.zig");
+
 fn tryDownloadRootCert(chain: *Certificate.Chain, options: *const Options) !void {
     if (Certificate.Chain != void) switch (options.ca) {
         else => {},
         .bundle => |ca| {
-            chain.verify(options.realtime_now) catch |err| switch (err) {
+            try ca_bundle.checkDeadline(ca.io, ca.deadline);
+            const owned = chain.*;
+            chain.* = .empty;
+            OwnedVerify(Certificate.Chain).run(ca.io, owned, options.realtime_now, ca.deadline) catch |err| switch (err) {
                 error.Unexpected => return error.TlsCertificateNotVerified,
                 else => |e| return e,
             };
-            var bundle: Certificate.Bundle = .empty;
-            defer bundle.deinit(ca.gpa);
-            if (bundle.rescan(ca.gpa, ca.io, options.realtime_now)) {
-                try ca.lock.lock(ca.io);
-                defer ca.lock.unlock(ca.io);
-                std.mem.swap(Certificate.Bundle, ca.bundle, &bundle);
-            } else |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => {},
-            }
+            try ca_bundle.checkDeadline(ca.io, ca.deadline);
+            ca_bundle.refreshInBackground(ca.gpa, ca.io);
             return; // the os has verified the certificate for us
         },
     };
     return error.TlsCertificateNotVerified;
+}
+
+/// CryptoAPI chain verification is synchronous and may fetch revocation data,
+/// so closing the proxy socket cannot interrupt it. Run it on a thread that
+/// owns the chain; on timeout that thread is detached and frees it when done.
+fn OwnedVerify(comptime Payload: type) type {
+    return struct {
+        const Self = @This();
+        const State = enum(u8) { running, done, abandoned };
+        const VerifyError = @typeInfo(@typeInfo(@TypeOf(Payload.verify)).@"fn".return_type.?).error_union.error_set;
+
+        payload: Payload,
+        now: std.Io.Timestamp,
+        io: std.Io,
+        result: VerifyError!void = {},
+        finished: std.Io.Event = .unset,
+        state: std.atomic.Value(State) = .init(.running),
+
+        fn worker(job: *Self) void {
+            job.result = job.payload.verify(job.now);
+            job.finished.set(job.io);
+            if (job.state.swap(.done, .acq_rel) == .abandoned) job.destroy();
+        }
+
+        fn destroy(job: *Self) void {
+            job.payload.deinit();
+            std.heap.c_allocator.destroy(job);
+        }
+
+        /// Takes ownership of `payload`, even on error.
+        fn run(io: std.Io, payload: Payload, now: std.Io.Timestamp, deadline: i128) (VerifyError || std.Io.Event.WaitTimeoutError || std.Io.ConcurrentError)!void {
+            const job = std.heap.c_allocator.create(Self) catch {
+                var orphan = payload;
+                orphan.deinit();
+                return error.ConcurrencyUnavailable;
+            };
+            job.* = .{ .payload = payload, .now = now, .io = io };
+            const thread = std.Thread.spawn(.{}, worker, .{job}) catch {
+                job.destroy();
+                return error.ConcurrencyUnavailable;
+            };
+            const until: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(@intCast(deadline)), .clock = .awake };
+            job.finished.waitTimeout(io, .{ .deadline = until }) catch |err| {
+                if (job.state.swap(.abandoned, .acq_rel) != .done) {
+                    thread.detach();
+                    return err;
+                }
+            };
+            thread.join();
+            defer job.destroy();
+            return job.result;
+        }
+    };
 }
 
 /// The priority order here is chosen based on what crypto algorithms Zig has
@@ -1976,4 +2030,47 @@ test "parseApplicationProtocol accepts one offered name and rejects bad selectio
     try std.testing.expectError(error.TlsIllegalParameter, parseApplicationProtocol(&.{ 0, 4, 2, 'h', '2' }, offered, &out));
     try std.testing.expectError(error.TlsIllegalParameter, parseApplicationProtocol(&.{ 0, 5, 2, 'h', '2', 1, 'x' }, offered, &out));
     try std.testing.expectError(error.TlsIllegalParameter, parseApplicationProtocol(&.{ 0, 1, 0 }, offered, &out));
+}
+
+const FakeChain = struct {
+    delay_ms: i64,
+    fail: bool,
+    freed: *std.Io.Event,
+
+    fn verify(self: *const FakeChain, _: std.Io.Timestamp) error{TlsCertificateNotVerified}!void {
+        std.testing.io.sleep(.fromMilliseconds(self.delay_ms), .awake) catch {};
+        if (self.fail) return error.TlsCertificateNotVerified;
+    }
+
+    fn deinit(self: *FakeChain) void {
+        self.freed.set(std.testing.io);
+    }
+};
+
+test "OwnedVerify returns at the deadline and the late verifier frees the chain" {
+    const netutil = @import("netutil.zig");
+    const io = std.testing.io;
+    var freed: std.Io.Event = .unset;
+    // The detached verifier sets `freed`; keep it alive on every exit path.
+    defer freed.waitUncancelable(io);
+    const start = netutil.monoNow(io);
+    const chain: FakeChain = .{ .delay_ms = 400, .fail = false, .freed = &freed };
+
+    const result = OwnedVerify(FakeChain).run(io, chain, .{ .nanoseconds = 0 }, start + 50 * std.time.ns_per_ms);
+
+    try std.testing.expectError(error.Timeout, result);
+    try std.testing.expect(netutil.elapsedMs(start, io) < 300);
+    try std.testing.expect(!freed.isSet());
+}
+
+test "OwnedVerify reports the verifier result and frees the chain" {
+    const netutil = @import("netutil.zig");
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |fail| {
+        var freed: std.Io.Event = .unset;
+        const chain: FakeChain = .{ .delay_ms = 0, .fail = fail, .freed = &freed };
+        const result = OwnedVerify(FakeChain).run(io, chain, .{ .nanoseconds = 0 }, netutil.deadlineNs(io, 2));
+        if (fail) try std.testing.expectError(error.TlsCertificateNotVerified, result) else try result;
+        try std.testing.expect(freed.isSet());
+    }
 }

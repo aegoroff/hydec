@@ -63,6 +63,7 @@ fn tlsOptions(
     application_protocols: []const []const u8,
     allow_insecure: bool,
     bundle: ?*Certificate.Bundle,
+    deadline: i128,
 ) tls.Client.Options {
     // Keep host.explicit so SNI is still sent; ca.no_verification also skips
     // hostname checks for allowInsecure.
@@ -76,6 +77,7 @@ fn tlsOptions(
                 .io = io,
                 .lock = ca_bundle.lock(),
                 .bundle = bundle.?,
+                .deadline = deadline,
             } },
         .application_protocols = application_protocols,
         .read_buffer = read_buf,
@@ -150,34 +152,28 @@ pub fn probe(
     port: u16,
     opts: Options,
     target: util.Target,
-    timeout_secs: u32,
+    deadline: i128,
     bind: ?[]const u8,
     addresses: ?*netutil.ProbeAddresses,
     stage: *util.Stage,
     dialed: ?*Io.net.IpAddress,
 ) !u64 {
-    const start = netutil.monoNow(io);
     const sni_use = if (opts.sni.len > 0) opts.sni else host;
 
     // Loaded once per process; keep it out of the measured time.
-    const bundle: ?*Certificate.Bundle = if (opts.allow_insecure) null else try ca_bundle.ensureCaBundle(gpa, io);
+    const bundle: ?*Certificate.Bundle = if (opts.allow_insecure) null else try ca_bundle.ensureCaBundle(gpa, io, deadline);
 
-    const connect_secs = netutil.remainingTimeoutSecs(start, io, timeout_secs);
-    if (connect_secs == 0) return error.Timeout;
     // Measured from the real dial; ALPN is part of this handshake.
     const attempt_start = netutil.monoNow(io);
     stage.* = .connect;
-    const stream = try netutil.connectHostPortWithAddresses(io, host, port, connect_secs, bind, addresses, dialed);
+    const stream = try netutil.connectHostPortUntil(io, host, port, deadline, bind, addresses, dialed);
     defer stream.close(io);
     stage.* = .handshake;
-
-    const remain = netutil.remainingTimeoutNs(start, io, timeout_secs);
-    if (remain == 0) return error.Timeout;
 
     // std.crypto.tls blocks without our poll deadlines — force-unblock via shutdown.
     var done = std.atomic.Value(bool).init(false);
     var fired = std.atomic.Value(bool).init(false);
-    var guard = try netutil.DeadlineShutdown.arm(io, stream, remain, &done, &fired);
+    var guard = try netutil.DeadlineShutdown.armUntil(io, stream, deadline, &done, &fired);
     defer guard.disarm();
 
     var sock_write_buf: [tls.Client.min_buffer_len]u8 = undefined;
@@ -195,7 +191,7 @@ pub fn probe(
     var tls_client = tls.Client.init(
         &stream_reader.interface,
         &stream_writer.interface,
-        tlsOptions(gpa, io, sni_use, &tls_read_buf, &tls_write_buf, &entropy, now, opts.alpn, opts.allow_insecure, bundle),
+        tlsOptions(gpa, io, sni_use, &tls_read_buf, &tls_write_buf, &entropy, now, opts.alpn, opts.allow_insecure, bundle, deadline),
     ) catch |err| return netutil.classifyIoErr(err, stream_writer.err, stream_reader.err, fired.load(.acquire));
     // WebSocket is HTTP/1.1 here; an h2 pick would make the following upgrade invalid.
     if (opts.transport_ws) {

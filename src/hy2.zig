@@ -63,23 +63,22 @@ pub fn probe(
     io: Io,
     proxy: proxy_uri.Proxy,
     target: util.Target,
-    timeout_secs: u32,
+    deadline: i128,
     bind_spec: ?[]const u8,
     addresses: ?*netutil.ProbeAddresses,
     stage: *util.Stage,
     dialed: ?*Io.net.IpAddress,
 ) !u64 {
     stage.* = .setup;
-    const deadline = netutil.deadlineNs(io, timeout_secs);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const opts = try Options.parse(arena.allocator(), proxy);
     var roots_snapshot: std.crypto.Certificate.Bundle = .empty;
     defer if (builtin.target.os.tag == .windows) roots_snapshot.deinit(gpa);
     const roots: ?*const std.crypto.Certificate.Bundle = if (opts.insecure) null else blk: {
-        const shared = try ca_bundle.ensureCaBundle(gpa, io);
+        const shared = try ca_bundle.ensureCaBundle(gpa, io, deadline);
         if (builtin.target.os.tag != .windows) break :blk shared;
-        roots_snapshot = try ca_bundle.snapshot(gpa, io, shared);
+        roots_snapshot = try ca_bundle.snapshot(gpa, io, shared, deadline);
         break :blk &roots_snapshot;
     };
 
@@ -91,7 +90,7 @@ pub fn probe(
     defer winner.connection.deinit();
     const peer = peers[winner.index];
     const ms = (switch (winner.connection.client) {
-        inline else => |client| probeConnected(gpa, io, client, opts, target, winner.connection.start, deadline, stage),
+        inline else => |client| probeConnected(gpa, io, client, opts, target, winner.started_at, deadline, stage),
     }) catch |err| {
         if (err == error.VolumeRefused) {
             if (dialed) |slot| slot.* = peer;
@@ -104,14 +103,16 @@ pub fn probe(
 }
 
 fn Winner(comptime Connection: type) type {
-    return struct { index: usize, connection: Connection };
+    return struct { index: usize, connection: Connection, started_at: i128 };
 }
 
 fn connectPeers(io: Io, peers: []const Io.net.IpAddress, deadline: i128, connector: anytype) !Winner(@TypeOf(connector).Connection) {
-    const Connected = Winner(@TypeOf(connector).Connection);
-    if (peers.len == 1) return .{ .index = 0, .connection = try connector.connect(io, peers[0], deadline) };
+    const started_at = netutil.monoNow(io);
+    const Connection = @TypeOf(connector).Connection;
+    if (peers.len == 1) return .{ .index = 0, .connection = try connector.connect(io, peers[0], deadline), .started_at = started_at };
     if (peers.len > MAX_PEERS) return error.TooManyResolvedAddresses;
 
+    const Connected = struct { index: usize, connection: Connection };
     const Result = union(enum) { connected: anyerror!Connected, wake: Io.Cancelable!void };
     const Worker = struct {
         fn connect(args: @TypeOf(connector), worker_io: Io, peer: Io.net.IpAddress, index: usize, until: i128) anyerror!Connected {
@@ -159,7 +160,7 @@ fn connectPeers(io: Io, peers: []const Io.net.IpAddress, deadline: i128, connect
                     next_start = netutil.monoNow(io);
                     continue;
                 };
-                return winner;
+                return .{ .index = winner.index, .connection = winner.connection, .started_at = started_at };
             },
             .wake => |outcome| {
                 try outcome;
@@ -195,7 +196,6 @@ const Connector = struct {
     bind_spec: ?[]const u8,
 
     const Connection = struct {
-        start: i128,
         client: union(enum) { ip4: *Client4, ip6: *Client6 },
 
         fn deinit(self: @This()) void {
@@ -210,9 +210,7 @@ const Connector = struct {
     };
 
     fn connect(self: @This(), io: Io, peer: Io.net.IpAddress, deadline: i128) !Connection {
-        const start = netutil.monoNow(io);
         return .{
-            .start = start,
             .client = switch (peer) {
                 .ip4 => .{ .ip4 = try connectPeer(Client4, self, io, peer, deadline) },
                 .ip6 => .{ .ip6 = try connectPeer(Client6, self, io, peer, deadline) },
@@ -496,6 +494,30 @@ test "Hysteria 2 keeps the first handshake alive after starting the fallback" {
     try std.testing.expectEqual(@as(usize, 0), winner.index);
     try std.testing.expect(second_started_at - start >= netutil.ADDRESS_START_DELAY_NS);
     try std.testing.expect(second_canceled);
+}
+
+test "Hysteria 2 includes the stagger when the fallback wins" {
+    const FakeConnector = struct {
+        const Connection = struct {
+            fn deinit(_: @This()) void {}
+        };
+
+        fn connect(_: @This(), io: Io, peer: Io.net.IpAddress, deadline: i128) !Connection {
+            if (peer == .ip6) {
+                const until: Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(@intCast(deadline)), .clock = .awake };
+                try until.wait(io);
+                return error.ConnectTimeout;
+            }
+            return .{};
+        }
+    };
+    const io = std.testing.io;
+    const peers = [_]Io.net.IpAddress{ try .parse("2001:db8::1", 443), try .parse("192.0.2.1", 443) };
+    const winner = try connectPeers(io, &peers, netutil.deadlineNs(io, 2), FakeConnector{});
+    defer winner.connection.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), winner.index);
+    try std.testing.expect(netutil.elapsedMs(winner.started_at, io) >= netutil.ADDRESS_START_DELAY_NS / std.time.ns_per_ms);
 }
 
 test "Hysteria 2 starts the next address immediately after refusal" {

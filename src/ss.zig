@@ -209,7 +209,7 @@ pub fn probe(
     method_name: []const u8,
     password: []const u8,
     target: util.Target,
-    timeout_secs: u32,
+    deadline: i128,
     bind: ?[]const u8,
     addresses: ?*netutil.ProbeAddresses,
     stage: *util.Stage,
@@ -223,11 +223,9 @@ pub fn probe(
 
     const start = netutil.monoNow(io);
     stage.* = .connect;
-    const stream = try netutil.connectHostPortWithAddresses(io, host, port, timeout_secs, bind, addresses, dialed);
+    const stream = try netutil.connectHostPortUntil(io, host, port, deadline, bind, addresses, dialed);
     defer stream.close(io);
     stage.* = .handshake;
-
-    const read_deadline_ns = start + @as(i128, timeout_secs) * std.time.ns_per_s;
 
     var wbuf: [2048]u8 = undefined;
     var rbuf: [2048]u8 = undefined;
@@ -259,17 +257,15 @@ pub fn probe(
 
     // Arm before the first write: a stuck peer / full window can block forever
     // on a blocking socket if the watchdog is not yet running.
-    const remain = netutil.remainingTimeoutNs(start, io, timeout_secs);
-    if (remain == 0) return error.Timeout;
     var done = std.atomic.Value(bool).init(false);
     var fired = std.atomic.Value(bool).init(false);
-    var guard = try netutil.DeadlineShutdown.arm(io, stream, remain, &done, &fired);
+    var guard = try netutil.DeadlineShutdown.armUntil(io, stream, deadline, &done, &fired);
     defer guard.disarm();
 
     w.interface.writeAll(packet[0..off]) catch |err| return netutil.classifyIoErr(err, w.err, null, fired.load(.acquire));
     w.interface.flush() catch |err| return netutil.classifyIoErr(err, w.err, null, fired.load(.acquire));
 
-    netutil.waitReadableUntil(stream, io, read_deadline_ns) catch |err| return netutil.classifyDeadlineErr(err, fired.load(.acquire));
+    netutil.waitReadableUntil(stream, io, deadline) catch |err| return netutil.classifyDeadlineErr(err, fired.load(.acquire));
     var server_salt: [32]u8 = undefined;
     r.interface.readSliceAll(server_salt[0..method.saltLen()]) catch |err| return netutil.classifyIoErr(err, null, r.err, fired.load(.acquire));
     stage.* = .reply;
@@ -646,7 +642,7 @@ test "probe reports the stage it failed at" {
 
     // Act
     var stage: util.Stage = .setup;
-    const result = probe(std.testing.allocator, io, "127.0.0.1", port, "aes-128-gcm", "pw", util.LATENCY_TARGET, 2, null, null, &stage, null);
+    const result = probe(std.testing.allocator, io, "127.0.0.1", port, "aes-128-gcm", "pw", util.LATENCY_TARGET, netutil.deadlineNs(io, 2), null, null, &stage, null);
     peer.join();
 
     // Assert: TCP came up, the first flight went unanswered.

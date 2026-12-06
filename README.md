@@ -59,9 +59,9 @@ hydec ping --check-volume 'trojan://...'
 
 | Flag | Description |
 |------|-------------|
-| `-t`, `--timeout` | Per-operation timeout in seconds (default: `5`) |
+| `-t`, `--timeout` | Timeout in seconds for each probe attempt and, in `best`, for the subscription download and each DNS lookup (default: `5`) |
 | `-I`, `--interface` | Bind probe sockets to a source IP or interface name (default: kernel chooses). Device names use `SO_BINDTODEVICE` on Linux (`CAP_NET_RAW`). Not supported on Windows (warns and ignores). Affects probes only — subscription fetch is unchanged |
-| `-v`, `--verbose` | `best` only: log each probe (Testing / OK / FAIL) |
+| `-v`, `--verbose` | `best` only: log `OK` / `FAIL` for each completed candidate to stderr; `Testing` appears only in debug builds |
 | `--strategy` | `best` only: ranking policy (`hydec`, `fastest`, `strict`). Default: `hydec` |
 | `--prefer-stable` | `best` only: rank by the worst of the 3 probes instead of the median; a candidate that needed a retry loses to every candidate that did not (see below) |
 | `--check-volume` | `best` and `ping`: after the latency probes, download 40 KB through the tunnel once; a stall fails the proxy (`volume/stalled`) |

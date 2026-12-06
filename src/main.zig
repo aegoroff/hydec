@@ -9,6 +9,7 @@ const proxy_uri = @import("proxy_uri.zig");
 const probe = @import("probe.zig");
 const util = @import("util.zig");
 const ca_bundle = @import("ca_bundle.zig");
+const netutil = @import("netutil.zig");
 
 const utf8_console = if (builtin.target.os.tag == .windows)
     @import("utf8_console.zig")
@@ -78,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn runBest(gpa: std.mem.Allocator, io: Io, opts: cli.Options) !void {
     std.log.info("Downloading subscription...", .{});
-    const body = fetch.fetchUrl(gpa, io, opts.uri, opts.timeout_secs) catch |err| {
+    const body = fetch.fetchUrl(gpa, io, opts.uri, netutil.deadlineNs(io, opts.timeout_secs)) catch |err| {
         std.log.err("failed to download subscription: {}", .{err});
         std.process.exit(1);
     };
