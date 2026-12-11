@@ -124,11 +124,7 @@ fn runBest(gpa: std.mem.Allocator, io: Io, opts: cli.Options) !void {
     if (best) |b| {
         const name = try proxy_uri.parseName(gpa, b.raw);
         defer if (name) |n| gpa.free(n);
-        if (name) |n| {
-            std.log.info("Best: {d}ms {s} — {s}", .{ b.latency_ms, b.host, n });
-        } else {
-            std.log.info("Best: {d}ms {s}", .{ b.latency_ms, b.host });
-        }
+        std.log.info("Best: {d}ms {f}{f}", .{ b.latency_ms, probe.LogText{ .text = b.host }, probe.NameSuffix{ .name = name } });
 
         var out_buf: [1024]u8 = undefined;
         var file_writer = Io.File.stdout().writerStreaming(io, &out_buf);
@@ -155,10 +151,11 @@ fn runPing(gpa: std.mem.Allocator, io: Io, opts: cli.Options) !void {
     var dialed: ?Io.net.IpAddress = null;
     const latency = probe.probeLatency(gpa, io, proxy, opts.timeout_secs, opts.interface, null, null, opts.check_volume, &stage, &dialed) catch |err| {
         std.log.warn("FAIL: {f}: {f} ({})", .{ probe.HostIdent{ .name = proxy.name, .host = proxy.host }, probe.FailReason{ .err = err, .stage = stage }, err });
-        std.process.exit(1);
+        // Parameter errors are bad input. A dead server stays exit 1.
+        std.process.exit(if (probe.isProxyInputError(err)) 2 else 1);
     };
 
-    std.log.info("OK: {d}ms {s}{f}", .{ latency.median_ms, proxy.host, probe.NameSuffix{ .name = proxy.name } });
+    std.log.info("OK: {d}ms {f}{f}", .{ latency.median_ms, probe.LogText{ .text = proxy.host }, probe.NameSuffix{ .name = proxy.name } });
 }
 
 test {

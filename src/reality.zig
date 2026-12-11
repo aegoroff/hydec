@@ -55,7 +55,7 @@ fn decodeShortId(sid_hex: []const u8, out: *[8]u8) !void {
     if (sid_hex.len > 16 or sid_hex.len % 2 != 0) return error.InvalidShortId;
     var bytes: [8]u8 = undefined;
     const blen = sid_hex.len / 2;
-    _ = try std.fmt.hexToBytes(bytes[0..blen], sid_hex);
+    _ = std.fmt.hexToBytes(bytes[0..blen], sid_hex) catch return error.InvalidShortId;
     @memcpy(out[0..blen], bytes[0..blen]);
 }
 
@@ -1024,6 +1024,9 @@ pub fn probeVless(
     dialed: ?*Io.net.IpAddress,
 ) !u64 {
     const sni_use = if (sni.len > 0) sni else host;
+    // A dead server must not hide a UUID the URI itself got wrong.
+    var uuid_bytes: [16]u8 = undefined;
+    try vless.parseUuid(uuid, &uuid_bytes);
 
     // Full attempt: dial, REALITY handshake and the tunneled requests.
     const start = netutil.monoNow(io);
@@ -1035,7 +1038,7 @@ pub fn probeVless(
 
     var auth_buf: [256]u8 = undefined;
     const http2: Http2Transport = switch (transport) {
-        .tcp => |flow| return probeVlessTcpHttps(gpa, rc, io, uuid, flow, target, start, stage),
+        .tcp => |flow| return probeVlessTcpHttps(gpa, rc, io, &uuid_bytes, flow, target, start, stage),
         .grpc => |grpc| .{ .grpc = .{
             .service = grpc.service,
             .authority = try grpc_gun.formatAuthority(&auth_buf, sni_use, port, grpc.authority),
@@ -1447,18 +1450,16 @@ const VisionPipe = struct {
     }
 };
 
-fn probeVlessTcpHttps(gpa: std.mem.Allocator, rc: *RealityConn, io: Io, uuid_text: []const u8, flow: []const u8, target: util.Target, start: i128, stage: *util.Stage) !u64 {
+fn probeVlessTcpHttps(gpa: std.mem.Allocator, rc: *RealityConn, io: Io, uuid: *const [16]u8, flow: []const u8, target: util.Target, start: i128, stage: *util.Stage) !u64 {
     const use_vision = std.mem.find(u8, flow, "vision") != null;
-    var uuid: [16]u8 = undefined;
-    try vless.parseUuid(uuid_text, &uuid);
 
     var hdr_buf: [256]u8 = undefined;
-    const hdr_len = try vless.encodeRequestDomain(&hdr_buf, &uuid, target.domain, util.PROBE_TLS_PORT, flow);
+    const hdr_len = try vless.encodeRequestDomain(&hdr_buf, uuid, target.domain, util.PROBE_TLS_PORT, flow);
     const pipe = try gpa.create(VisionPipe);
     defer gpa.destroy(pipe);
     pipe.* = .{
         .rc = rc,
-        .uuid = uuid,
+        .uuid = uuid.*,
         .vless_hdr = hdr_buf[0..hdr_len],
         .use_vision = use_vision,
         .vision_raw = !use_vision,
@@ -2731,6 +2732,15 @@ test "decodePublicKey length" {
     var out: [32]u8 = undefined;
     try decodePublicKey(pbk, &out);
     try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &out);
+}
+
+test "decodeShortId rejects a bad hex digit" {
+    var out: [8]u8 = undefined;
+    try std.testing.expectError(error.InvalidShortId, decodeShortId("zz", &out));
+    try std.testing.expectError(error.InvalidShortId, decodeShortId("abc", &out));
+    try decodeShortId("", &out);
+    try decodeShortId("0a", &out);
+    try std.testing.expectEqual(@as(u8, 0x0a), out[0]);
 }
 
 const HandshakeTestPeer = struct {

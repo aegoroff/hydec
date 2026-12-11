@@ -191,6 +191,7 @@ fn probeOne(
             const transport: reality.Transport = switch (proxy.transport) {
                 .tcp => .{ .tcp = flow },
                 .grpc => grpc: {
+                    if (flow.len != 0) return error.UnsupportedGrpcFlow;
                     const mode = (try proxy.getParamDecoded(params, "mode")) orelse "";
                     if (mode.len != 0 and !std.mem.eql(u8, mode, "gun")) return error.UnsupportedGrpcMode;
                     break :grpc .{ .grpc = .{
@@ -334,6 +335,45 @@ pub fn isTransient(err: anyerror) bool {
     };
 }
 
+/// URI and parameter errors. `ping` exits 2 for these; a dead server stays exit 1.
+pub fn isProxyInputError(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidProxyUri,
+        error.InvalidPublicKey,
+        error.InvalidShortId,
+        error.InvalidUuid,
+        error.SniTooLong,
+        error.InvalidHysteriaPin,
+        error.InvalidAlpnProtocol,
+        error.InvalidWsPath,
+        error.InvalidWsHost,
+        error.InvalidXhttpExtra,
+        error.InvalidXhttpPadding,
+        error.InvalidXhttpAuthority,
+        error.InvalidXhttpPath,
+        error.MissingRealityPublicKey,
+        error.FlowTooLong,
+        error.TooManyAlpnProtocols,
+        error.UnsupportedPlugin,
+        error.UnsupportedTransport,
+        error.UnsupportedSecurity,
+        error.UnsupportedProtocol,
+        error.UnsupportedVlessEncryption,
+        error.UnsupportedGrpcMode,
+        error.UnsupportedGrpcFlow,
+        error.UnsupportedXhttpFlow,
+        error.UnsupportedXhttpMode,
+        error.UnsupportedXhttpExtra,
+        error.UnsupportedSsMethod,
+        error.UnsupportedObfs,
+        error.UnsupportedHysteriaEch,
+        error.UnsupportedHysteriaPortHopping,
+        error.SkippedVmess,
+        => true,
+        else => false,
+    };
+}
+
 /// Fill `samples` from `prober.probe()`; fail on the first non-transient error or once
 /// `TRANSIENT_RETRIES` is used up. Returns how many retries were spent.
 fn collectSamples(prober: anytype, samples: []u64) !usize {
@@ -421,7 +461,7 @@ fn probeLatencyWith(
         _ = probeWithin(runProbe, gpa, io, proxy, util.VOLUME_TARGET, timeout_secs, bind, &address_cache, stage, null) catch |err| switch (err) {
             error.VolumeRefused => {
                 if (!volumeRefusalIgnored(proxy)) return err;
-                std.log.warn("volume check skipped for {s}:{d}: download refused", .{ proxy.host, proxy.port });
+                std.log.warn("volume check skipped for {f}:{d}: download refused", .{ LogText{ .text = proxy.host }, proxy.port });
             },
             else => return volumeError(err, stage.*),
         };
@@ -639,12 +679,47 @@ pub const RetrySuffix = struct {
     }
 };
 
+/// One log field. Control bytes are escaped so a fragment cannot split the line.
+/// The stored name and the URI printed to stdout stay unchanged.
+pub const LogText = struct {
+    text: []const u8,
+
+    pub fn format(self: LogText, w: *Io.Writer) Io.Writer.Error!void {
+        try writeLogText(w, self.text);
+    }
+};
+
+fn writeLogText(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {
+    const hex = "0123456789abcdef";
+    var start: usize = 0;
+    for (text, 0..) |c, i| {
+        if (c >= 0x20 and c != 0x7f) continue;
+        try w.writeAll(text[start..i]);
+        const named = switch (c) {
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            else => null,
+        };
+        if (named) |lit| {
+            try w.writeAll(lit);
+        } else {
+            try w.writeAll(&[_]u8{ '\\', 'x', hex[c >> 4], hex[c & 0xf] });
+        }
+        start = i + 1;
+    }
+    try w.writeAll(text[start..]);
+}
+
 /// `" — name"` when the proxy is named, otherwise nothing.
 pub const NameSuffix = struct {
     name: ?[]const u8,
 
     pub fn format(self: NameSuffix, w: *Io.Writer) Io.Writer.Error!void {
-        if (self.name) |n| try w.print(" — {s}", .{n});
+        if (self.name) |n| {
+            try w.writeAll(" — ");
+            try writeLogText(w, n);
+        }
     }
 };
 
@@ -655,9 +730,12 @@ pub const HostIdent = struct {
 
     pub fn format(self: HostIdent, w: *Io.Writer) Io.Writer.Error!void {
         if (self.name) |n| {
-            try w.print("{s} ({s})", .{ n, self.host });
+            try writeLogText(w, n);
+            try w.writeAll(" (");
+            try writeLogText(w, self.host);
+            try w.writeByte(')');
         } else {
-            try w.print("{s}", .{self.host});
+            try writeLogText(w, self.host);
         }
     }
 };
@@ -692,6 +770,7 @@ pub fn failHint(err: anyerror) []const u8 {
         error.GrpcEmptyResponse => "empty/no-data",
         error.GrpcBadStatus => "grpc/status",
         error.XhttpBadStatus => "xhttp/status",
+        error.UnsupportedGrpcFlow => "grpc/unsupported-flow",
         error.UnsupportedXhttpMode => "xhttp/unsupported-mode",
         error.UnsupportedXhttpFlow => "xhttp/unsupported-flow",
         error.UnsupportedXhttpExtra => "xhttp/unsupported-extra",
@@ -779,9 +858,9 @@ fn probeGroup(shared: *Shared, items: []WorkItem, phase: enum { grouped, dns_fal
 
         if (shared.verbose) {
             if (proxy.name) |n| {
-                std.log.debug("Testing: {s} ({s}:{d})", .{ n, proxy.host, proxy.port });
+                std.log.debug("Testing: {f} ({f}:{d})", .{ LogText{ .text = n }, LogText{ .text = proxy.host }, proxy.port });
             } else {
-                std.log.debug("Testing: {s}:{d}", .{ proxy.host, proxy.port });
+                std.log.debug("Testing: {f}:{d}", .{ LogText{ .text = proxy.host }, proxy.port });
             }
         }
 
@@ -801,7 +880,7 @@ fn probeGroup(shared: *Shared, items: []WorkItem, phase: enum { grouped, dns_fal
         }
 
         if (shared.verbose) {
-            std.log.info("OK: {d}ms (min {d}, max {d}{f}) {s}{f}", .{ latency.median_ms, latency.min_ms, latency.max_ms, RetrySuffix{ .retries = latency.retries }, proxy.host, NameSuffix{ .name = proxy.name } });
+            std.log.info("OK: {d}ms (min {d}, max {d}{f}) {f}{f}", .{ latency.median_ms, latency.min_ms, latency.max_ms, RetrySuffix{ .retries = latency.retries }, LogText{ .text = proxy.host }, NameSuffix{ .name = proxy.name } });
         }
 
         item.latency = latency;
@@ -1691,6 +1770,59 @@ test "OK/FAIL log formatters render both named and unnamed proxies" {
         "FAIL: 1.2.3.4: slow/timeout",
         try std.mem.print(&buf, "FAIL: {f}: {s}", .{ HostIdent{ .name = null, .host = "1.2.3.4" }, failHint(error.Timeout) }),
     );
+    try std.testing.expectEqualStrings(
+        "FAIL: Test\\nsecond (127.0.0.1): slow/timeout",
+        try std.mem.print(&buf, "FAIL: {f}: {s}", .{ HostIdent{ .name = "Test\nsecond", .host = "127.0.0.1" }, failHint(error.Timeout) }),
+    );
+    try std.testing.expectEqualStrings(
+        "OK: 42ms 1.2.3.4 — a\\tb\\x7f",
+        try std.mem.print(&buf, "OK: {d}ms {f}{f}", .{ 42, LogText{ .text = "1.2.3.4" }, NameSuffix{ .name = "a\tb\x7f" } }),
+    );
+}
+
+test "probeOne rejects a bad VLESS UUID and an oversized SNI before dialing" {
+    const gpa = std.testing.allocator;
+    const pbk = "pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const long_sni = comptime blk: {
+        const prefix = "vless://00000000-1111-2222-3333-444444444444@192.0.2.10:443?security=reality&" ++ pbk ++ "&sni=";
+        var buf: [prefix.len + 256]u8 = undefined;
+        @memcpy(buf[0..prefix.len], prefix);
+        @memset(buf[prefix.len..], 'a');
+        break :blk buf;
+    };
+    const cases = [_]struct { line: []const u8, err: anyerror }{
+        .{ .line = "vless://not-a-uuid@192.0.2.10:443?security=reality&" ++ pbk, .err = error.InvalidUuid },
+        .{ .line = &long_sni, .err = error.SniTooLong },
+    };
+    for (cases) |case| {
+        var proxy = try proxy_uri.parse(gpa, case.line);
+        defer proxy.deinit(gpa);
+        var stage: util.Stage = .setup;
+
+        // 192.0.2.10 is TEST-NET, so a dial would hang or fail differently.
+        try std.testing.expectError(case.err, probeOne(gpa, std.testing.io, proxy, util.LATENCY_TARGET, netutil.deadlineNs(std.testing.io, 1), null, null, &stage, null));
+        try std.testing.expectEqual(util.Stage.setup, stage);
+    }
+}
+
+test "probeOne rejects a non-empty flow on gRPC and XHTTP before dialing" {
+    const gpa = std.testing.allocator;
+    const base = "vless://00000000-1111-2222-3333-444444444444@192.0.2.10:443?security=reality&flow=xtls-rprx-vision&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&";
+    const cases = [_]struct { query: []const u8, err: anyerror }{
+        .{ .query = "type=grpc&mode=gun", .err = error.UnsupportedGrpcFlow },
+        .{ .query = "type=xhttp&mode=auto", .err = error.UnsupportedXhttpFlow },
+    };
+    for (cases) |case| {
+        const line = try std.mem.concat(gpa, u8, &.{ base, case.query });
+        defer gpa.free(line);
+        var proxy = try proxy_uri.parse(gpa, line);
+        defer proxy.deinit(gpa);
+        var stage: util.Stage = .setup;
+
+        // 192.0.2.10 is TEST-NET, so a dial would hang or fail differently.
+        try std.testing.expectError(case.err, probeOne(gpa, std.testing.io, proxy, util.LATENCY_TARGET, netutil.deadlineNs(std.testing.io, 1), null, null, &stage, null));
+        try std.testing.expectEqual(util.Stage.setup, stage);
+    }
 }
 
 test "probeOne rejects Trojan transports it cannot carry before dialing" {
@@ -1888,6 +2020,16 @@ test "collectSamples does not retry deterministic errors" {
 
     try std.testing.expectError(error.TlsAlert, collectSamples(FakeProber{ .script = &script, .calls = &calls }, &samples));
     try std.testing.expectEqual(@as(usize, 1), calls);
+}
+
+test "isProxyInputError is a bad URI, not a dead server" {
+    try std.testing.expect(isProxyInputError(error.InvalidPublicKey));
+    try std.testing.expect(isProxyInputError(error.InvalidShortId));
+    try std.testing.expect(isProxyInputError(error.SniTooLong));
+    try std.testing.expect(isProxyInputError(error.UnsupportedGrpcFlow));
+    try std.testing.expect(!isProxyInputError(error.Timeout));
+    try std.testing.expect(!isProxyInputError(error.ConnectionRefused));
+    try std.testing.expect(!isProxyInputError(error.TlsAlert));
 }
 
 test "isTransient splits network blips from deterministic failures" {
@@ -2676,4 +2818,5 @@ test "failHint names the ALPN and plugin failures" {
     try std.testing.expectEqualStrings("alpn/too-many", failHint(error.TooManyAlpnProtocols));
     try std.testing.expectEqualStrings("alpn/invalid", failHint(error.InvalidAlpnProtocol));
     try std.testing.expectEqualStrings("unsupported-plugin", failHint(error.UnsupportedPlugin));
+    try std.testing.expectEqualStrings("grpc/unsupported-flow", failHint(error.UnsupportedGrpcFlow));
 }

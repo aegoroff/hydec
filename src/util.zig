@@ -213,8 +213,7 @@ pub const ProbeReply = union(enum) {
     }
 
     /// Parse a well-formed HTTP/1.0 or HTTP/1.1 status line prefix and return the
-    /// three-digit status code. Returns null if the response does not start with a
-    /// valid status line (e.g. `HTTP/1.1 nonsense`).
+    /// status code. Only 100..599 is a status; `HTTP/1.1 nonsense` and `000` are null.
     fn parseHttpStatus(resp: []const u8) ?u16 {
         const prefix = "HTTP/1.";
         if (!std.mem.startsWith(u8, resp, prefix)) return null;
@@ -231,7 +230,9 @@ pub const ProbeReply = union(enum) {
         if (d0 < '0' or d0 > '9' or d1 < '0' or d1 > '9' or d2 < '0' or d2 > '9') return null;
         const tail = resp[code_start + 3];
         if (tail != ' ' and tail != '\r') return null;
-        return @as(u16, d0 - '0') * 100 + @as(u16, d1 - '0') * 10 + @as(u16, d2 - '0');
+        const status = @as(u16, d0 - '0') * 100 + @as(u16, d1 - '0') * 10 + @as(u16, d2 - '0');
+        if (status < 100 or status > 599) return null;
+        return status;
     }
 };
 
@@ -751,6 +752,10 @@ test "ProbeReply.download tells a Cloudflare refusal from a broken node" {
     try std.testing.expectError(error.VolumeRefused, reply.check("HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"));
     // Malformed status lines are the node's fault, not a Cloudflare refusal.
     try std.testing.expectError(error.ProbeResponseMismatch, reply.check("HTTP/1.1 nonsense\r\n\r\n"));
+    try std.testing.expectError(error.ProbeResponseMismatch, reply.check("HTTP/1.1 000 Invalid\r\nContent-Length: 0\r\n\r\n"));
+    try std.testing.expectError(error.ProbeResponseMismatch, reply.check("HTTP/1.1 099 Continue\r\n\r\n"));
+    try std.testing.expectError(error.ProbeResponseMismatch, reply.check("HTTP/1.1 600 Weird\r\nContent-Length: 0\r\n\r\n"));
+    try std.testing.expectError(error.ProbeResponseMismatch, reply.check("HTTP/1.1 999 Weird\r\nContent-Length: 0\r\n\r\n"));
     try std.testing.expectError(error.ProbeResponseMismatch, reply.check("HTTP/1.1  200 OK\r\nContent-Length: 3\r\n\r\nabc"));
     try std.testing.expectError(error.ProbeResponseMismatch, reply.check("HTTP/1.2 200 OK\r\nContent-Length: 3\r\n\r\nabc"));
     // The trace check is unchanged: any mismatch is the node's fault.
